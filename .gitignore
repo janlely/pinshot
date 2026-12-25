@@ -6,4 +6,5 @@ zig-out/
 .direnv/
 
 # Test images
-test/*.png
+test/*.png# Captured test frames (regenerated per-session, may be corrupt)
+frame_*.png

@@ -341,10 +341,7 @@ fn getOutputName(_: std.mem.Allocator) ![:0]const u8 {
 
 /// Minimal PNG file loader using libpng.
 fn loadPngFile(allocator: std.mem.Allocator, filepath: []const u8) !ImageBuffer {
-    _ = allocator;
-    _ = filepath;
-    // Placeholder: in production use libpng or a pure-Zig PNG decoder
-    return error.FileNotFound;
+    return png.loadPng(allocator, filepath);
 }
 
 test "cli help" {

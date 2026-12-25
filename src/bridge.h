@@ -39,3 +39,6 @@
 
 // zlib for PNG compression
 #include <zlib.h>
+
+// libpng for PNG decoding
+#include <png.h>

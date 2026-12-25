@@ -69,7 +69,8 @@ fn createFgMask(allocator: std.mem.Allocator, gray: []const u8, reverse: bool) !
     const thresh = otsuThreshold(gray, reverse);
     const mask = try allocator.alloc(u8, gray.len);
     for (gray, 0..) |pixel, i| {
-        mask[i] = if (reverse) @intFromBool(pixel > thresh) else @intFromBool(pixel < thresh);
+        // reverse=true aligns with img_cat.py THRESH_BINARY_INV: dark pixels = foreground
+        mask[i] = if (reverse) @intFromBool(pixel < thresh) else @intFromBool(pixel > thresh);
     }
     return mask;
 }
@@ -202,9 +203,12 @@ fn computeWeightedMAE(
         }
     }
 
-    const fg_norm = if (fg_count > 0) fg_error / @as(f64, @floatFromInt(fg_count)) else 0;
-    const bg_norm = if (bg_count > 0) bg_error / @as(f64, @floatFromInt(bg_count)) else 0;
-    total_error = fg_norm * opts.fg_weight + bg_norm * opts.bg_weight;
+    // img_cat.py formula:
+    //   weighted_diff = (mean_fg * fg_weight * len_fg + mean_bg * bg_weight * len_bg) / (len_fg + len_bg)
+    // which equals (fg_error * fg_weight + bg_error * bg_weight) / total_count
+    const total_count = fg_count + bg_count;
+    if (total_count == 0) return 0.0;
+    total_error = (fg_error * opts.fg_weight + bg_error * opts.bg_weight) / @as(f64, @floatFromInt(total_count));
 
     return total_error;
 }

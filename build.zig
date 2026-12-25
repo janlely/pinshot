@@ -81,4 +81,34 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+
+    // PNG codec test (needs the C bridge + zlib/libpng)
+    const png_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/png.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    png_test_mod.addImport("c", c_module);
+    png_test_mod.linkSystemLibrary("z", .{});
+    png_test_mod.linkSystemLibrary("png16", .{});
+    const png_tests = b.addTest(.{
+        .root_module = png_test_mod,
+    });
+    const run_png_tests = b.addRunArtifact(png_tests);
+    test_step.dependOn(&run_png_tests.step);
+
+    // Integration test (PNG encode/decode + stitching pipeline)
+    const integration_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/integration_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    integration_test_mod.addImport("c", c_module);
+    integration_test_mod.linkSystemLibrary("z", .{});
+    integration_test_mod.linkSystemLibrary("png16", .{});
+    const integration_tests = b.addTest(.{
+        .root_module = integration_test_mod,
+    });
+    const run_integration_tests = b.addRunArtifact(integration_tests);
+    test_step.dependOn(&run_integration_tests.step);
 }
