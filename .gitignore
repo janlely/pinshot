@@ -1,0 +1,9 @@
+# Build artifacts
+.zig-cache/
+zig-out/
+
+# direnv cache
+.direnv/
+
+# Test images
+test/*.png

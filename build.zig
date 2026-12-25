@@ -1,0 +1,84 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const root_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // Translate C headers
+    const translate_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/bridge.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // Project include paths
+    translate_c.addIncludePath(b.path("proto/generated"));
+    translate_c.addIncludePath(b.path("."));
+    translate_c.addIncludePath(b.path("proto"));
+
+    // Read system include paths from PINSHOT_INCLUDE_PATH env var
+    if (b.graph.environ_map.get("PINSHOT_INCLUDE_PATH")) |paths_str| {
+        var iter = std.mem.splitScalar(u8, paths_str, ':');
+        while (iter.next()) |path| {
+            if (path.len > 0) {
+                translate_c.addIncludePath(.{ .cwd_relative = path });
+            }
+        }
+    }
+
+    const c_module = translate_c.createModule();
+    root_module.addImport("c", c_module);
+
+    // Link system libraries
+    root_module.linkSystemLibrary("wayland-client", .{});
+    root_module.linkSystemLibrary("wayland-cursor", .{});
+    root_module.linkSystemLibrary("gtk4", .{});
+    root_module.linkSystemLibrary("cairo", .{});
+    root_module.linkSystemLibrary("z", .{});
+    root_module.linkSystemLibrary("gdk_pixbuf-2.0", .{});
+    root_module.linkSystemLibrary("png16", .{});
+
+    // Compile generated protocol C code
+    const proto_sources = [_][]const u8{
+        "proto/generated/ext-image-capture-source-v1-client.c",
+        "proto/generated/ext-image-copy-capture-v1-client.c",
+        "proto/generated/wlr-layer-shell-unstable-v1-client.c",
+        "proto/generated/wlr-screencopy-unstable-v1-client.c",
+    };
+    for (proto_sources) |src_path| {
+        root_module.addCSourceFile(.{ .file = b.path(src_path), .flags = &.{"-std=c11"} });
+    }
+    // Stub symbols for unused protocol dependencies
+    root_module.addCSourceFile(.{ .file = b.path("proto/generated/proto_stubs.c"), .flags = &.{"-std=c11"} });
+
+    const exe = b.addExecutable(.{
+        .name = "pinshot",
+        .root_module = root_module,
+    });
+
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    const run_step = b.step("run", "Run the application");
+    run_step.dependOn(&run_cmd.step);
+
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/stitch.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_mod.linkSystemLibrary("z", .{});
+    const tests = b.addTest(.{
+        .root_module = test_mod,
+    });
+    const run_tests = b.addRunArtifact(tests);
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_tests.step);
+}
