@@ -3,6 +3,7 @@ const c = @import("c");
 const types = @import("types.zig");
 const wayland_mod = @import("wayland.zig");
 const capture_mod = @import("capture.zig");
+const stitch = @import("stitch.zig");
 
 const WaylandConnection = wayland_mod.WaylandConnection;
 
@@ -25,7 +26,6 @@ pub const SelectionOverlay = struct {
     height: i32,
     state: State,
     pending_action: Action,
-    frames: std.ArrayList(types.ImageBuffer),
     sel_start_x: f64,
     sel_start_y: f64,
     sel_end_x: f64,
@@ -37,6 +37,13 @@ pub const SelectionOverlay = struct {
     dirty: bool,
     allocator: std.mem.Allocator,
     btn_rects: [4]BtnRect,
+    frame_count: u32,
+    accumulated: ?types.ImageBuffer,
+    stitch_results: ?std.ArrayList(types.OverlapResult),
+    last_result: ?types.OverlapResult,
+    last_confident: bool,
+    pending_capture: bool,
+    first_capture_done: bool,
 
     const ShmSlot = struct { buffer: ?*c.wl_buffer, data: []u8, size: usize };
     const BTN_W: f64 = 80;
@@ -50,17 +57,18 @@ pub const SelectionOverlay = struct {
             .buffers = [_]ShmSlot{.{ .buffer = null, .data = &.{}, .size = 0 }, .{ .buffer = null, .data = &.{}, .size = 0 }},
             .current_buffer = 0, .cairo_surface = null, .cairo_cr = null, .pointer = null, .keyboard = null,
             .width = 0, .height = 0, .state = .Idle, .pending_action = .None,
-            .frames = std.ArrayList(types.ImageBuffer).initCapacity(allocator, 8) catch @panic("OOM"),
             .sel_start_x = 0, .sel_start_y = 0, .sel_end_x = 0, .sel_end_y = 0,
             .pointer_x = 0, .pointer_y = 0,
             .btn_rects = std.mem.zeroes([4]BtnRect),
+            .frame_count = 0,
+            .accumulated = null, .stitch_results = null, .last_result = null,
+            .last_confident = false, .pending_capture = false, .first_capture_done = false,
             .should_close = false, .configured = false, .dirty = true, .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *SelectionOverlay) void {
-        for (self.frames.items) |*img| img.deinit(self.allocator);
-        self.frames.deinit(self.allocator);
+        self.disposeAccumulated();
         if (self.cairo_cr) |cr| c.cairo_destroy(cr);
         if (self.cairo_surface) |cs| c.cairo_surface_destroy(cs);
         for (&self.buffers) |*slot| { if (slot.buffer) |b| c.wl_buffer_destroy(b); slot.buffer = null; }
@@ -83,6 +91,13 @@ pub const SelectionOverlay = struct {
                 self.render();
                 self.dirty = false;
             }
+            // Pending scroll-frame capture, issued between event bursts so
+            // the just-moved content (and our freshly committed repaint) is
+            // what gets screenshotted.
+            if (self.pending_capture and self.state == .ScrollingCapture) {
+                self.pending_capture = false;
+                self.captureAndStitch();
+            }
             if (c.wl_display_dispatch(self.conn.display) < 0) return error.WaylandConnectionFailed;
         }
         if (self.state == .Done and self.pending_action != .Cancel) return self.getSelection();
@@ -99,7 +114,10 @@ pub const SelectionOverlay = struct {
     }
 
     pub fn getAction(self: *SelectionOverlay) Action { return self.pending_action; }
-    pub fn getFrames(self: *SelectionOverlay) []types.ImageBuffer { return self.frames.items; }
+    pub fn getResultImage(self: *SelectionOverlay) ?types.ImageBuffer { return self.accumulated; }
+    pub fn getStitchResults(self: *SelectionOverlay) []types.OverlapResult {
+        return if (self.stitch_results) |r| r.items else &[_]types.OverlapResult{};
+    }
 
     // ---- Setup ----
     fn createLayerSurface(self: *SelectionOverlay) !void {
@@ -172,17 +190,19 @@ pub const SelectionOverlay = struct {
                 c.cairo_rectangle(cr, sx, sy, sw, sh);
                 c.cairo_fill(cr);
                 c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
-                c.cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
-                c.cairo_set_line_width(cr, 2);
-                c.cairo_rectangle(cr, sx, sy, sw, sh);
-                c.cairo_stroke(cr);
 
                 if (self.state == .ScrollingCapture) {
-                    c.cairo_set_source_rgba(cr, 1.0, 0.55, 0.0, 0.9);
+                    // Solid 2px border: captureRegionContent() crops this ring
+                    // out of every frame so it never leaks into the stitch.
+                    c.cairo_set_source_rgba(cr, 1.0, 0.55, 0.0, 0.95);
                     c.cairo_set_line_width(cr, 2);
-                    c.cairo_rectangle(cr, sx - 1, sy - 1, sw + 2, sh + 2);
+                    c.cairo_rectangle(cr, sx, sy, sw, sh);
                     c.cairo_stroke(cr);
                 } else {
+                    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+                    c.cairo_set_line_width(cr, 2);
+                    c.cairo_rectangle(cr, sx, sy, sw, sh);
+                    c.cairo_stroke(cr);
                     c.cairo_set_source_rgba(cr, 0.2, 0.6, 1.0, 0.7);
                     c.cairo_set_line_width(cr, 1);
                     c.cairo_set_dash(cr, &[_]f64{ 5, 5 }, 2, 0);
@@ -193,17 +213,7 @@ pub const SelectionOverlay = struct {
             }
 
             if (self.state == .Annotating) self.renderToolbar(cr, sx, sy, sw, sh);
-            if (self.state == .ScrollingCapture) {
-                // Buffer is zero-initialized so the string is null-terminated for Cairo
-                var buf: [128]u8 = std.mem.zeroes([128]u8);
-                _ = std.fmt.bufPrint(&buf, "Scroll: {d} frame(s) | Save / Add / Cancel", .{self.frames.items.len}) catch unreachable;
-                c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
-                c.cairo_select_font_face(cr, "Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_NORMAL);
-                c.cairo_set_font_size(cr, 14);
-                c.cairo_move_to(cr, sx + 8, @max(sy - 10, 20));
-                _ = c.cairo_show_text(cr, @ptrCast(buf[0..].ptr));
-                self.renderScrollToolbar(cr, sx, sy, sw, sh);
-            }
+            if (self.state == .ScrollingCapture) self.renderStrip(cr, sx, sy, sw, sh);
         }
 
         c.cairo_surface_flush(self.cairo_surface);
@@ -257,18 +267,60 @@ pub const SelectionOverlay = struct {
         return .None;
     }
 
-    fn renderScrollToolbar(_: *SelectionOverlay, cr: ?*c.cairo_t, sx: f64, sy: f64, sw: f64, sh: f64) void {
+    /// Geometry of the scroll-capture strip (same layout as the MVP):
+    /// buttons pinned below the selection at (sx, sy + sh + 8), the
+    /// frame-count label above the selection. Both stay outside the
+    /// selection content so frames are captured clean.
+    fn stripGeom(self: *SelectionOverlay) struct { tb_x: f64, btn_y: f64, text_x: f64, text_y: f64 } {
+        const sx = @min(self.sel_start_x, self.sel_end_x);
+        const sy = @min(self.sel_start_y, self.sel_end_y);
+        const sh = @abs(self.sel_end_y - self.sel_start_y);
+        return .{
+            .tb_x = sx,
+            .btn_y = sy + sh + 8,
+            .text_x = sx + 8,
+            .text_y = @max(sy - 10, 20),
+        };
+    }
+
+    fn renderStrip(self: *SelectionOverlay, cr: ?*c.cairo_t, sx: f64, sy: f64, sw: f64, sh: f64) void {
+        _ = sx;
+        _ = sy;
         _ = sw;
+        _ = sh;
+        const geo = self.stripGeom();
         const total_w = 3 * BTN_W + 2 * BTN_GAP;
-        const tb_x = sx;
-        const tb_y = sy + sh + 8;
+        const tb_x = geo.tb_x;
+        const tb_y = geo.btn_y;
+
+        // Status line (MVP position): frame count label above the selection
+        var status: [128]u8 = std.mem.zeroes([128]u8);
+        const warn: []const u8 = if (self.last_result != null and !self.last_confident) "  ⚠ low overlap" else "";
+        _ = std.fmt.bufPrint(&status, "frames {d} · {d}px{s}   (a=add · Enter=save · Esc=cancel)", .{
+            self.frame_count,
+            if (self.accumulated) |a| a.height else 0,
+            warn,
+        }) catch {};
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.95);
+        c.cairo_select_font_face(cr, "Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_NORMAL);
+        c.cairo_set_font_size(cr, 14);
+        c.cairo_move_to(cr, geo.text_x, geo.text_y);
+        _ = c.cairo_show_text(cr, @ptrCast(status[0..].ptr));
+
+        // Buttons: Add / Save / Cancel
         c.cairo_set_source_rgba(cr, 0.15, 0.15, 0.15, 0.92);
-        c.cairo_rectangle(cr, tb_x - TOOLBAR_PAD, tb_y - TOOLBAR_PAD, total_w + 2 * TOOLBAR_PAD, BTN_H + 2 * TOOLBAR_PAD);
+        c.cairo_rectangle(cr, tb_x - TOOLBAR_PAD, tb_y, total_w + 2 * TOOLBAR_PAD, BTN_H);
         _ = c.cairo_fill(cr);
         const specs = [_]struct { label: []const u8, color: [3]f64 }{
-            .{ .label = "Save", .color = .{ 0.3, 0.7, 0.3 } },
             .{ .label = "Add", .color = .{ 0.3, 0.5, 0.9 } },
+            .{ .label = "Save", .color = .{ 0.3, 0.7, 0.3 } },
             .{ .label = "Cancel", .color = .{ 0.7, 0.3, 0.3 } },
+        };
+        self.btn_rects = [_]BtnRect{
+            .{ .x = tb_x, .y = tb_y, .w = BTN_W, .h = BTN_H },
+            .{ .x = tb_x + BTN_W + BTN_GAP, .y = tb_y, .w = BTN_W, .h = BTN_H },
+            .{ .x = tb_x + 2 * (BTN_W + BTN_GAP), .y = tb_y, .w = BTN_W, .h = BTN_H },
+            .{ .x = 0, .y = 0, .w = 0, .h = 0 },
         };
         for (specs, 0..) |spec, i| {
             const bx = tb_x + @as(f64, @floatFromInt(i)) * (BTN_W + BTN_GAP);
@@ -285,43 +337,127 @@ pub const SelectionOverlay = struct {
         }
     }
 
-    fn hitTestScrollToolbar(self: *SelectionOverlay, px: f64, py: f64) Action {
+    fn hitTestStrip(self: *SelectionOverlay, px: f64, py: f64) Action {
         if (self.state != .ScrollingCapture) return .None;
-        const sx = @min(self.sel_start_x, self.sel_end_x);
-        const sy = @min(self.sel_start_y, self.sel_end_y);
-        const sh = @abs(self.sel_end_y - self.sel_start_y);
-        const tb_x = sx;
-        const tb_y = sy + sh + 8;
-        const actions = [_]Action{ .Save, .ScrollSS, .Cancel };
-        for (0..3) |i| {
-            const bx = tb_x + @as(f64, @floatFromInt(i)) * (BTN_W + BTN_GAP);
-            if (px >= bx and px <= bx + BTN_W and py >= tb_y and py <= tb_y + BTN_H) return actions[i];
+        const actions = [_]Action{ .ScrollSS, .Save, .Cancel };
+        for (self.btn_rects[0..3], 0..) |r, i| {
+            if (px >= r.x and px <= r.x + r.w and py >= r.y and py <= r.y + r.h) return actions[i];
         }
         return .None;
     }
 
-    // ---- Input region for scroll mode ----
-    fn setScrollInputRegion(self: *SelectionOverlay) void {
+    fn stripRects(self: *SelectionOverlay) [3]struct { x: i32, y: i32, w: i32, h: i32 } {
+        const geo = self.stripGeom();
+        const bx: i32 = @intFromFloat(geo.tb_x);
+        const by: i32 = @intFromFloat(geo.btn_y);
+        const bw: i32 = @intFromFloat(BTN_W);
+        const bh: i32 = @intFromFloat(BTN_H);
+        const gap: i32 = @intFromFloat(BTN_GAP);
+        return .{
+            .{ .x = bx, .y = by, .w = bw, .h = bh },
+            .{ .x = bx + bw + gap, .y = by, .w = bw, .h = bh },
+            .{ .x = bx + 2 * (bw + gap), .y = by, .w = bw, .h = bh },
+        };
+    }
+
+    // ---- Input regions for scroll mode ----
+    fn setStripInputRegion(self: *SelectionOverlay) void {
         const region = c.wl_compositor_create_region(self.conn.compositor);
-        const sx = @min(self.sel_start_x, self.sel_end_x);
-        const sy = @min(self.sel_start_y, self.sel_end_y);
-        const sh = @abs(self.sel_end_y - self.sel_start_y);
-        const tb_x: i32 = @intFromFloat(sx);
-        const tb_y: i32 = @intFromFloat(sy + sh + 8);
-        const total_w: i32 = @intFromFloat(3 * BTN_W + 2 * BTN_GAP + 2 * TOOLBAR_PAD);
-        const total_h: i32 = @intFromFloat(BTN_H + 2 * TOOLBAR_PAD);
-        c.wl_region_add(region, tb_x - @as(i32, @intFromFloat(TOOLBAR_PAD)), tb_y - @as(i32, @intFromFloat(TOOLBAR_PAD)), total_w, total_h);
+        const rects = self.stripRects();
+        for (rects) |r| {
+            const pad: i32 = @intFromFloat(TOOLBAR_PAD);
+            c.wl_region_add(region, r.x - pad, r.y - pad, r.w + 2 * pad, r.h + 2 * pad);
+        }
         c.wl_surface_set_input_region(self.surface, region);
         c.wl_region_destroy(region);
         c.wl_surface_commit(self.surface);
     }
 
-    pub fn setPassthrough(self: *SelectionOverlay, passthrough: bool) void {
+    fn setInteractiveInputRegion(self: *SelectionOverlay) void {
         const region = c.wl_compositor_create_region(self.conn.compositor);
-        if (!passthrough) c.wl_region_add(region, 0, 0, self.width, self.height);
+        c.wl_region_add(region, 0, 0, self.width, self.height);
         c.wl_surface_set_input_region(self.surface, region);
         c.wl_region_destroy(region);
         c.wl_surface_commit(self.surface);
+    }
+
+    // ---- Scroll capture: incremental in-memory stitching ----
+    fn disposeAccumulated(self: *SelectionOverlay) void {
+        if (self.accumulated) |*img| {
+            img.deinit(self.allocator);
+            self.accumulated = null;
+        }
+        if (self.stitch_results) |*res| {
+            res.deinit(self.allocator);
+            self.stitch_results = null;
+        }
+        self.last_result = null;
+        self.last_confident = false;
+        self.frame_count = 0;
+        self.first_capture_done = false;
+    }
+
+    /// Capture the first frame right when the user clicks Scroll, so the
+    /// user does not need to scroll back to the start position first.
+    /// Called from the main loop: the border has just been repainted by
+    /// render() and its commit is already in the compositor's queue, so the
+    /// frame grabbed here shows clean content — the orange border is
+    /// cropped out by captureRegionContent().
+    fn firstCapture(self: *SelectionOverlay) void {
+        const rect = self.getSelection() orelse return;
+        var img = capture_mod.captureRegionContent(self.allocator, self.conn, rect) catch |err| {
+            std.debug.print("First-frame capture failed: {}\n", .{err});
+            return;
+        };
+        const results = std.ArrayList(types.OverlapResult).initCapacity(self.allocator, 16) catch {
+            img.deinit(self.allocator);
+            return;
+        };
+        self.accumulated = img;
+        self.stitch_results = results;
+        self.frame_count = 1;
+        self.first_capture_done = true;
+        self.dirty = true;
+        std.debug.print("Scroll capture started: frame 1 = {d}x{d}, click 'Add' after each page scroll\n", .{ img.width, img.height });
+    }
+
+    /// Capture the current selection content and stitch it onto the
+    /// accumulated buffer immediately (O(frame) cost, no batch pass at the
+    /// end).
+    fn captureAndStitch(self: *SelectionOverlay) void {
+        if (!self.first_capture_done) {
+            self.firstCapture();
+            return;
+        }
+        const rect = self.getSelection() orelse return;
+        var new_img = capture_mod.captureRegionContent(self.allocator, self.conn, rect) catch |err| {
+            std.debug.print("Frame capture failed: {}\n", .{err});
+            return;
+        };
+        defer new_img.deinit(self.allocator);
+
+        var acc = self.accumulated orelse return;
+        const stitched = stitch.stitchTwoImages(self.allocator, acc, new_img, .{}) catch |err| {
+            std.debug.print("Stitch failed: {}\n", .{err});
+            return;
+        };
+
+        // stitchTwoImages copies pixels, so the old accumulated buffer and
+        // the frame we just consumed are both free to release.
+        acc.deinit(self.allocator);
+        self.accumulated = stitched.image;
+        self.last_result = stitched.result;
+        self.last_confident = stitched.result.confident;
+        if (self.stitch_results) |*res| {
+            res.append(self.allocator, stitched.result) catch {};
+        }
+        self.frame_count += 1;
+        self.dirty = true;
+
+        std.debug.print(
+            "Frame {d}: overlap={d}px score={d:.2} confident={} total={d}px\n",
+            .{ self.frame_count, stitched.result.overlap, stitched.result.score, stitched.result.confident, self.accumulated.?.height },
+        );
     }
 };
 
@@ -351,16 +487,29 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
     if (button != 272) return;
     self.dirty = true;
     switch (self.state) {
-        .Idle => { if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) { self.state = .Selecting; self.sel_start_x = self.pointer_x; self.sel_start_y = self.pointer_y; self.sel_end_x = self.pointer_x; self.sel_end_y = self.pointer_y; } },
-        .Selecting => { if (state == c.WL_POINTER_BUTTON_STATE_RELEASED) self.state = .Annotating; },
+        .Idle => {
+            if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) {
+                self.state = .Selecting;
+                self.sel_start_x = self.pointer_x;
+                self.sel_start_y = self.pointer_y;
+                self.sel_end_x = self.pointer_x;
+                self.sel_end_y = self.pointer_y;
+            }
+        },
+        .Selecting => {
+            if (state == c.WL_POINTER_BUTTON_STATE_RELEASED) self.state = .Annotating;
+        },
         .Annotating => {
             if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) {
                 switch (self.hitTestToolbar(self.pointer_x, self.pointer_y)) {
                     .ScrollSS => {
-                        self.frames.items.len = 0;
                         self.state = .ScrollingCapture;
-                        self.setScrollInputRegion();
-                        // Defer capture: happen on next render loop iteration
+                        // Repaint the orange border + strip (commits in
+                        // render()), then let the main loop grab the current
+                        // view as frame 1 — deferred so our repaint is what
+                        // the compositor shows when it takes the screenshot.
+                        self.pending_capture = true;
+                        self.setStripInputRegion();
                     },
                     .Cancel => { self.pending_action = .Cancel; self.state = .Done; },
                     .Save, .Copy => { self.pending_action = self.hitTestToolbar(self.pointer_x, self.pointer_y); self.state = .Done; },
@@ -370,19 +519,17 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
         },
         .ScrollingCapture => {
             if (state == c.WL_POINTER_BUTTON_STATE_PRESSED) {
-                switch (self.hitTestScrollToolbar(self.pointer_x, self.pointer_y)) {
-                    .Save => { self.pending_action = .ScrollSS; self.state = .Done; self.setPassthrough(false); },
-                    .ScrollSS => {
-                        // Capture a frame and add to list
-                        if (capture_mod.captureRegion(self.allocator, self.conn, self.getSelection().?)) |frame| {
-                            self.frames.append(self.allocator, frame) catch {};
-                        } else |_| {}
+                switch (self.hitTestStrip(self.pointer_x, self.pointer_y)) {
+                    .ScrollSS => self.pending_capture = true,
+                    .Save => {
+                        self.pending_action = .ScrollSS;
+                        self.state = .Done;
+                        self.setInteractiveInputRegion();
                     },
                     .Cancel => {
-                        for (self.frames.items) |*img| img.deinit(self.allocator);
-                        self.frames.items.len = 0;
+                        self.disposeAccumulated();
                         self.state = .Annotating;
-                        self.setPassthrough(false);
+                        self.setInteractiveInputRegion();
                     },
                     else => {},
                 }
@@ -391,6 +538,7 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
         .Done => {},
     }
 }
+
 fn pointerAxis(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, _: c.wl_fixed_t) callconv(.c) void {}
 fn pointerFrame(_: ?*anyopaque, _: ?*c.wl_pointer) callconv(.c) void {}
 fn pointerAxisSource(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32) callconv(.c) void {}
@@ -409,8 +557,18 @@ fn keyboardKey(data: ?*anyopaque, _: ?*c.wl_keyboard, _: u32, _: u32, key: u32, 
     self.dirty = true;
     switch (self.state) {
         .ScrollingCapture => {
-            if (key == 1) { self.state = .Annotating; self.setPassthrough(false); }
-            else if (key == 28) { self.pending_action = .ScrollSS; self.state = .Done; self.setPassthrough(false); }
+            if (key == 1) { // ESC: back to annotating
+                self.disposeAccumulated();
+                self.pending_capture = false;
+                self.state = .Annotating;
+                self.setInteractiveInputRegion();
+            } else if (key == 28) { // ENTER: save result
+                self.pending_action = .ScrollSS;
+                self.state = .Done;
+                self.setInteractiveInputRegion();
+            } else if (key == 30) { // 'a': add next frame (same as clicking Add)
+                self.pending_capture = true;
+            }
         },
         .Annotating => { if (key == 1) self.state = .Idle else if (key == 28) { self.pending_action = .Save; self.state = .Done; } },
         .Idle, .Selecting => { if (key == 1) { self.pending_action = .Cancel; self.state = .Done; } },

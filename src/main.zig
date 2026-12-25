@@ -92,43 +92,32 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
     if (selection) |sel| {
         std.debug.print("Selected: {}x{}+{}+{}\n", .{ sel.w, sel.h, sel.x, sel.y });
 
-        // Handle scroll-capture stitching
-        if (action == .ScrollSS and overlay.getFrames().len > 0) {
-            const frames = overlay.getFrames();
+        // Handle scroll-capture stitching (frames were already stitched
+        // incrementally in the overlay; this is just save + clipboard).
+        // The result image and stitch-results lists stay owned by the
+        // overlay (freed by its deinit); we only borrow them here.
+        if (action == .ScrollSS) {
+            const result_img = overlay.getResultImage() orelse {
+                std.debug.print("No scroll-capture result\n", .{});
+                return;
+            };
             const home = std.c.getenv("HOME") orelse "/tmp";
             const save_dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/screenshots", .{home});
             _ = c.mkdir(@ptrCast(save_dir.ptr), 0o755);
 
-            // Save each individual frame first
-            const ts = @as(u64, @bitCast(c.time(null)));
-            for (frames, 0..) |frame, i| {
-                const frame_path = try std.fmt.allocPrint(allocator, "{s}/frame_{d}_{d}.png", .{ save_dir, ts, i });
-                var frame_buf = try util.PngBufferWriter.init(allocator, 1024 * 1024);
-                defer frame_buf.deinit();
-                try png.writePng(allocator, frame_buf.writer(), frame);
-                util.writeFile(frame_path, frame_buf.items()) catch |err| {
-                    std.debug.print("Warn: failed to save frame {d}: {}\n", .{ i, err });
-                };
-                std.debug.print("Saved frame {d}: {s}\n", .{ i, frame_path });
+            for (overlay.getStitchResults(), 0..) |r, idx| {
+                std.debug.print("  Segment {d}: overlap={d}, score={d:.2}, confident={}\n", .{ idx + 2, r.overlap, r.score, r.confident });
             }
 
-            // Stitch all frames
-            std.debug.print("Stitching {d} frames...\n", .{frames.len});
-            var result = stitch.stitchMultiple(allocator, frames, types.StitchOptions{}) catch |err| {
-                std.debug.print("Stitch failed: {}\n", .{err});
-                return;
-            };
-            defer result.image.deinit(allocator);
-            defer result.results.deinit(allocator);
-
+            const ts = @as(u64, @bitCast(c.time(null)));
             const path = try std.fmt.allocPrint(allocator, "{s}/pinshot_stitch_{d}.png", .{ save_dir, ts });
             var png_buf = try util.PngBufferWriter.init(allocator, 1024 * 1024);
             defer png_buf.deinit();
-            try png.writePng(allocator, png_buf.writer(), result.image);
+            try png.writePng(allocator, png_buf.writer(), result_img);
             try util.writeFile(path, png_buf.items());
-            std.debug.print("Stitched and saved: {s}\n", .{path});
+            std.debug.print("Stitched and saved: {s} ({d}x{d})\n", .{ path, result_img.width, result_img.height });
 
-            clipboard.copyToClipboard(allocator, result.image) catch {};
+            clipboard.copyToClipboard(allocator, result_img) catch {};
             std.debug.print("Copied to clipboard\n", .{});
             return;
         }

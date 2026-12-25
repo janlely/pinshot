@@ -119,6 +119,31 @@ pub fn captureRegion(
     return full.crop(allocator, @intCast(r.x), @intCast(r.y), @intCast(r.w), @intCast(r.h));
 }
 
+/// Safety margin (per side) excluded from scroll-capture frames: the
+/// overlay's solid 2px border around the selection plus a small halo that
+/// absorbs antialiasing and any subpixel drift, so no border pixel ever
+/// leaks into a stitched frame.
+pub const BorderRing: i32 = 4;
+
+/// The content rectangle: selection with the overlay border ring excluded.
+pub fn contentRect(rect: types.Rect) types.Rect {
+    const r = rect.normalized();
+    const b: i32 = BorderRing;
+    if (r.w <= 2 * b + 1 or r.h <= 2 * b + 1) return r;
+    return types.Rect.init(r.x + b, r.y + b, r.w - 2 * b, r.h - 2 * b);
+}
+
+/// Capture the output and crop the border-free content of a selection region.
+pub fn captureRegionContent(
+    allocator: std.mem.Allocator,
+    conn: *WaylandConnection,
+    rect: types.Rect,
+) !ImageBuffer {
+    const full = try captureOutput(allocator, conn);
+    const r = contentRect(rect);
+    return full.crop(allocator, @intCast(r.x), @intCast(r.y), @intCast(r.w), @intCast(r.h));
+}
+
 /// Capture a region and write to PNG file.
 pub fn captureToPng(
     allocator: std.mem.Allocator,
