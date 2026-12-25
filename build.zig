@@ -111,4 +111,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_integration_tests = b.addRunArtifact(integration_tests);
     test_step.dependOn(&run_integration_tests.step);
+
+    // Annotation compositing test (needs the C bridge + Cairo)
+    const annotate_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/annotate.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    annotate_test_mod.addImport("c", c_module);
+    annotate_test_mod.linkSystemLibrary("cairo", .{});
+    const annotate_tests = b.addTest(.{
+        .root_module = annotate_test_mod,
+    });
+    const run_annotate_tests = b.addRunArtifact(annotate_tests);
+    test_step.dependOn(&run_annotate_tests.step);
 }

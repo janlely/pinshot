@@ -7,6 +7,7 @@ const stitch = @import("stitch.zig");
 const png = @import("png.zig");
 const clipboard = @import("app.zig");
 const util = @import("util.zig");
+const annotate = @import("annotate.zig");
 const c = @import("c");
 
 const ImageBuffer = types.ImageBuffer;
@@ -97,10 +98,13 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
         // The result image and stitch-results lists stay owned by the
         // overlay (freed by its deinit); we only borrow them here.
         if (action == .ScrollSS) {
-            const result_img = overlay.getResultImage() orelse {
+            var result_img = overlay.getResultImage() orelse {
                 std.debug.print("No scroll-capture result\n", .{});
                 return;
             };
+            // Bake annotations drawn before entering scroll mode, offset by the
+            // border ring that scroll captures crop out of every frame.
+            try annotate.compositeAll(allocator, &result_img, overlay.getAnnotations(), sel.x + capture_mod.BorderRing, sel.y + capture_mod.BorderRing);
             const home = std.c.getenv("HOME") orelse "/tmp";
             const save_dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/screenshots", .{home});
             _ = c.mkdir(@ptrCast(save_dir.ptr), 0o755);
@@ -123,10 +127,11 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
         }
 
         // Normal single-frame capture
-        const img = capture_mod.captureRegion(allocator, &conn, sel) catch |err| {
+        var img = capture_mod.captureRegion(allocator, &conn, sel) catch |err| {
             std.debug.print("Capture failed: {}\n", .{err});
             return;
         };
+        try annotate.compositeAll(allocator, &img, overlay.getAnnotations(), sel.x, sel.y);
 
         // Save to ~/Pictures/screenshots/
         const home = std.c.getenv("HOME") orelse "/tmp";
