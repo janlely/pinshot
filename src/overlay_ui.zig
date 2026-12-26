@@ -93,6 +93,8 @@ const SIG_STEP: u32 = 8; // horizontal decimation for the scroll-change signatur
 const MIN_SHIFT_RATIO: f64 = 0.40; // stitch once scrolled >= 40% of the frame height
 const SCROLL_ALIGNED_MAD: f64 = 60.0; // fg-weighted MAD below which the view is still "aligned"
 const MAX_SCROLL_PX: u32 = 20000; // safety cap for auto-capture output height
+const PREVIEW_W: f64 = 120; // fixed width of the scroll-capture thumbnail preview
+const PREVIEW_GAP: f64 = 16; // gap between the selection and the preview
 
 fn clamp(v: f64, lo: f64, hi: f64) f64 {
     return @max(lo, @min(hi, v));
@@ -614,7 +616,10 @@ pub const SelectionOverlay = struct {
                 self.renderAnnotations(cr, sx, sy, sw, sh);
                 self.renderToolbar(cr, sx, sy, sw, sh);
             }
-            if (self.state == .ScrollingCapture) self.renderStrip(cr, sx, sy, sw, sh);
+            if (self.state == .ScrollingCapture) {
+            self.renderStrip(cr, sx, sy, sw, sh);
+            self.renderPreview(cr, sx, sy, sw, sh);
+        }
         }
 
         c.cairo_surface_flush(self.cairo_surface);
@@ -905,6 +910,67 @@ pub const SelectionOverlay = struct {
         }
     }
 
+    /// Draw a live thumbnail of the stitched result beside the selection.
+    /// Fixed width; height grows with the stitched aspect ratio. Shown only
+    /// after the first stitch (frame 2 onward).
+    fn renderPreview(self: *SelectionOverlay, cr: ?*c.cairo_t, sx: f64, sy: f64, sw: f64, _: f64) void {
+        const acc = self.accumulated orelse return;
+        if (self.frame_count < 2) return;
+        if (acc.width == 0 or acc.height == 0) return;
+
+        const tw: f64 = PREVIEW_W;
+        const max_h: f64 = @as(f64, @floatFromInt(self.height)) - 2 * PAD;
+        var th: f64 = tw * @as(f64, @floatFromInt(acc.height)) / @as(f64, @floatFromInt(acc.width));
+        th = @max(1.0, @min(th, max_h));
+
+        // Place it to the right of the selection; fall back to the left if the
+        // right side would overflow the output.
+        var px: f64 = sx + sw + PREVIEW_GAP;
+        if (px + tw > @as(f64, @floatFromInt(self.width)) - PAD) {
+            px = sx - PREVIEW_GAP - tw;
+            if (px < PAD) px = PAD;
+        }
+        const py: f64 = sy;
+
+        const tw_i: u32 = @intFromFloat(tw);
+        const th_i: u32 = @intFromFloat(th);
+        const nbytes = @as(usize, tw_i) * @as(usize, th_i) * 4;
+        const thumb = self.allocator.alloc(u8, nbytes) catch return;
+        defer self.allocator.free(thumb);
+
+        const acc_w = acc.width;
+        const acc_h = acc.height;
+        var ty: u32 = 0;
+        while (ty < th_i) : (ty += 1) {
+            const src_y: usize = @as(usize, ty) * acc_h / th_i;
+            const row = acc.row(@intCast(src_y));
+            const dst_base = @as(usize, ty) * @as(usize, tw_i);
+            var tx: u32 = 0;
+            while (tx < tw_i) : (tx += 1) {
+                const src_x: usize = @as(usize, tx) * acc_w / tw_i;
+                const si = src_x * 4;
+                const di = (dst_base + tx) * 4;
+                thumb[di + 0] = row[si + 0];
+                thumb[di + 1] = row[si + 1];
+                thumb[di + 2] = row[si + 2];
+                thumb[di + 3] = 0xFF;
+            }
+        }
+
+        const surf = c.cairo_image_surface_create_for_data(thumb.ptr, c.CAIRO_FORMAT_ARGB32, @intCast(tw_i), @intCast(th_i), @intCast(tw_i * 4));
+        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_SOURCE);
+        c.cairo_set_source_surface(cr, surf, px, py);
+        c.cairo_rectangle(cr, px, py, @floatFromInt(tw_i), @floatFromInt(th_i));
+        _ = c.cairo_fill(cr);
+        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
+        c.cairo_surface_destroy(surf);
+
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+        c.cairo_set_line_width(cr, 1.5);
+        c.cairo_rectangle(cr, px - 1, py - 1, tw + 2, th + 2);
+        _ = c.cairo_stroke(cr);
+    }
+
     fn hitTestToolbar(self: *SelectionOverlay, px: f64, py: f64) ?BtnKind {
         if (self.state != .Annotating) return null;
         for (0..self.btn_count) |i| {
@@ -957,7 +1023,7 @@ pub const SelectionOverlay = struct {
         };
     }
 
-    fn stripRects(self: *SelectionOverlay) [4]struct { x: i32, y: i32, w: i32, h: i32 } {
+    fn stripRects(self: *SelectionOverlay) [3]struct { x: i32, y: i32, w: i32, h: i32 } {
         const geo = self.stripGeom();
         const bx: i32 = @intFromFloat(geo.tb_x);
         const by: i32 = @intFromFloat(geo.btn_y);
@@ -968,7 +1034,6 @@ pub const SelectionOverlay = struct {
             .{ .x = bx, .y = by, .w = bw, .h = bh },
             .{ .x = bx + bw + gap, .y = by, .w = bw, .h = bh },
             .{ .x = bx + 2 * (bw + gap), .y = by, .w = bw, .h = bh },
-            .{ .x = bx + 3 * (bw + gap), .y = by, .w = bw, .h = bh },
         };
     }
 
