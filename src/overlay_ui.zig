@@ -36,7 +36,6 @@ const BtnKind = enum {
     scroll,
     strip_save,
     strip_copy,
-    strip_add,
     strip_cancel,
 };
 
@@ -45,7 +44,7 @@ const ANNOTATE_KINDS = [_]BtnKind{
     .tool_arrow,   .tool_mosaic, .tool_text,
     .undo,         .exit,        .save,         .copy,         .scroll,
 };
-const STRIP_KINDS = [_]BtnKind{ .strip_save, .strip_copy, .strip_add, .strip_cancel };
+const STRIP_KINDS = [_]BtnKind{ .strip_save, .strip_copy, .strip_cancel };
 
 const SubHit = union(enum) { size, alpha, color: usize, mode: usize };
 const Slider = enum { size, alpha };
@@ -882,7 +881,7 @@ pub const SelectionOverlay = struct {
         // Status line (informational, not a button).
         var status: [128]u8 = std.mem.zeroes([128]u8);
         const warn: []const u8 = if (self.last_result != null and !self.last_confident) "  low-overlap" else "";
-        _ = std.fmt.bufPrint(&status, "frames {d} · {d}px{s}   add · Enter=save · Esc=cancel", .{
+        _ = std.fmt.bufPrint(&status, "frames {d} · {d}px{s}   Enter=save · Esc=cancel", .{
             self.frame_count,
             if (self.accumulated) |a| a.height else 0,
             warn,
@@ -1172,7 +1171,7 @@ pub const SelectionOverlay = struct {
                 self.setStripInputRegion();
                 self.applyCursor();
             },
-            .strip_save, .strip_copy, .strip_add, .strip_cancel => {},
+            .strip_save, .strip_copy, .strip_cancel => {},
         }
     }
 
@@ -1412,7 +1411,6 @@ fn iconSvg(kind: BtnKind) ?[]const u8 {
         .save, .strip_save => icons.save,
         .copy, .strip_copy => icons.copy,
         .scroll => icons.scroll,
-        .strip_add => icons.add,
         .exit, .strip_cancel => null,
     };
 }
@@ -1560,7 +1558,6 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
                             self.state = .Done;
                             self.setInteractiveInputRegion();
                         },
-                        .strip_add => self.pending_capture = true,
                         .strip_cancel => self.exitProgram(),
                         else => {},
                     }
@@ -1616,8 +1613,6 @@ fn keyboardKey(data: ?*anyopaque, _: ?*c.wl_keyboard, _: u32, _: u32, key: u32, 
                 self.pending_action = .ScrollSS;
                 self.state = .Done;
                 self.setInteractiveInputRegion();
-            } else if (key == 30) {
-                self.pending_capture = true;
             }
         },
         .Annotating => {
