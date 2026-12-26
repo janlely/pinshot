@@ -3,7 +3,7 @@ const types = @import("types.zig");
 const wayland_mod = @import("wayland.zig");
 const capture_mod = @import("capture.zig");
 const overlay_ui = @import("overlay_ui.zig");
-const stitch = @import("stitch.zig");
+const stitch_cli = @import("stitch_cli.zig");
 const png = @import("png.zig");
 const clipboard = @import("app.zig");
 const util = @import("util.zig");
@@ -35,7 +35,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     } else if (std.mem.eql(u8, cmd, "snap")) {
         try runSnapMode(allocator, raw_args);
     } else if (std.mem.eql(u8, cmd, "stitch")) {
-        try runStitchMode(allocator, raw_args);
+        try stitch_cli.run(allocator, raw_args[2..]);
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         printUsage();
     } else {
@@ -112,7 +112,7 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
 
             if (action == .ScrollSS) {
                 const home = std.c.getenv("HOME") orelse "/tmp";
-                const save_dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/screenshots", .{home});
+                const save_dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/pinshot", .{home});
                 _ = c.mkdir(@ptrCast(save_dir.ptr), 0o755);
                 const ts = @as(u64, @bitCast(c.time(null)));
                 const path = try std.fmt.allocPrint(allocator, "{s}/pinshot_stitch_{d}.png", .{ save_dir, ts });
@@ -133,11 +133,12 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
             std.debug.print("Capture failed: {}\n", .{err});
             return;
         };
+        defer img.deinit(allocator);
         try annotate.compositeAll(allocator, &img, overlay.getAnnotations(), sel.x, sel.y);
 
-        // Save to ~/Pictures/screenshots/
+        // Save to ~/Pictures/pinshot/
         const home = std.c.getenv("HOME") orelse "/tmp";
-        const save_dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/screenshots", .{home});
+        const save_dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/pinshot", .{home});
         _ = c.mkdir(@ptrCast(save_dir.ptr), 0o755);
         const path = try std.fmt.allocPrint(allocator, "{s}/pinshot_{d}.png", .{ save_dir, @as(u64, @bitCast(c.time(null))) });
         var png_buf = try util.PngBufferWriter.init(allocator, 1024 * 1024);
@@ -254,10 +255,11 @@ fn runSnapMode(allocator: std.mem.Allocator, raw_args: []const [*:0]const u8) !v
 
     const selection = try overlay.run();
     if (selection) |sel| {
-        const img = try capture_mod.captureRegion(allocator, &conn, sel);
+        var img = try capture_mod.captureRegion(allocator, &conn, sel);
+        defer img.deinit(allocator);
         const path = save_path orelse blk: {
             const home = std.c.getenv("HOME") orelse "/tmp";
-            const dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/screenshots", .{home});
+            const dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/pinshot", .{home});
             _ = c.mkdir(@ptrCast(dir.ptr), 0o755);
             break :blk try std.fmt.allocPrint(allocator, "{s}/pinshot_{d}.png", .{ dir, @as(u64, @bitCast(c.time(null))) });
         };
@@ -272,72 +274,9 @@ fn runSnapMode(allocator: std.mem.Allocator, raw_args: []const [*:0]const u8) !v
     }
 }
 
-// ---- Mode: stitch (Gate 4) ----
-fn runStitchMode(allocator: std.mem.Allocator, raw_args: []const [*:0]const u8) !void {
-    var filepaths = std.ArrayList([:0]const u8).initCapacity(allocator, 16) catch return error.OutOfMemory;
-    defer filepaths.deinit(allocator);
-    var output_path: [:0]const u8 = "stitched.png";
-    var min_overlap_ratio: f32 = 0.3;
-
-    var i: usize = 2;
-    while (i < raw_args.len) : (i += 1) {
-        const arg = std.mem.span(raw_args[i]);
-        if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
-            i += 1;
-            if (i < raw_args.len) output_path = std.mem.span(raw_args[i]);
-        } else if (std.mem.eql(u8, arg, "--min-overlap")) {
-            i += 1;
-            if (i < raw_args.len) min_overlap_ratio = try std.fmt.parseFloat(f32, std.mem.span(raw_args[i]));
-        } else if (!std.mem.startsWith(u8, arg, "-")) {
-            try filepaths.append(allocator, std.mem.span(raw_args[i]));
-        }
-    }
-
-    if (filepaths.items.len < 2) {
-        std.debug.print("Error: stitch requires at least 2 input images\n", .{});
-        return error.StitchEmptyInput;
-    }
-
-    var images = std.ArrayList(ImageBuffer).initCapacity(allocator, 16) catch return error.OutOfMemory;
-    defer {
-        for (images.items) |*img| img.deinit(allocator);
-        images.deinit(allocator);
-    }
-
-    for (filepaths.items) |path| {
-        const img = try loadPngFile(allocator, path);
-        try images.append(allocator, img);
-    }
-
-    const opts = types.StitchOptions{ .min_overlap_ratio = min_overlap_ratio };
-    std.debug.print("Stitching {d} images...\n", .{images.items.len});
-    const stitch_result = try stitch.stitchMultiple(allocator, images.items, opts);
-    var result = stitch_result;
-    defer result.image.deinit(allocator);
-    defer result.results.deinit(allocator);
-
-    for (result.results.items, 0..) |r, idx| {
-        std.debug.print("  Segment {d}: overlap={d}, score={d:.2}, confident={}\n", .{ idx + 1, r.overlap, r.score, r.confident });
-    }
-    std.debug.print("Final height: {d}px\n", .{result.image.height});
-
-    // Write stitched output as PNG
-    var stitch_buf = try util.PngBufferWriter.init(allocator, 1024 * 1024);
-    defer stitch_buf.deinit();
-    try png.writePng(allocator, stitch_buf.writer(), result.image);
-    try util.writeFile(output_path, stitch_buf.items());
-
-    std.debug.print("Stitched image saved to: {s}\n", .{output_path});
-}
-
 // ---- Helpers ----
 fn getOutputName(_: std.mem.Allocator) ![:0]const u8 {
     return "DP-1";
-}
-
-/// Minimal PNG file loader using libpng.
-fn loadPngFile(allocator: std.mem.Allocator, filepath: []const u8) !ImageBuffer {
-    return png.loadPng(allocator, filepath);
 }
 
 test "cli help" {

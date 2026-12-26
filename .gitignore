@@ -2,6 +2,9 @@
 .zig-cache/
 zig-out/
 
+# Frame-capture debug dumps (PINSHOT_DEBUG_FRAMES)
+.frames/
+
 # direnv cache
 .direnv/
 

@@ -62,7 +62,8 @@ pub fn captureOutput(
     }
     if (state.failed) return error.CaptureFailed;
 
-    const shm_buf = try wayland_mod.createShmBuffer(conn, @intCast(state.width), @intCast(state.height));
+    var shm_buf = try wayland_mod.createShmBuffer(conn, @intCast(state.width), @intCast(state.height));
+    defer shm_buf.deinit(); // destroy wl_buffer + wl_shm_pool, unmap, close fd
     state.shm_data = shm_buf.data;
     state.shm_size = shm_buf.size;
 
@@ -95,9 +96,6 @@ pub fn captureOutput(
         }
     }
 
-    _ = c.munmap(state.shm_data.?.ptr, state.shm_size);
-    _ = c.close(shm_buf.fd);
-
     return ImageBuffer{
         .data = dst_data,
         .width = width,
@@ -114,7 +112,8 @@ pub fn captureRegion(
     conn: *WaylandConnection,
     rect: types.Rect,
 ) !ImageBuffer {
-    const full = try captureOutput(allocator, conn);
+    var full = try captureOutput(allocator, conn);
+    defer full.deinit(allocator);
     const r = rect.normalized();
     return full.crop(allocator, @intCast(r.x), @intCast(r.y), @intCast(r.w), @intCast(r.h));
 }
@@ -139,7 +138,8 @@ pub fn captureRegionContent(
     conn: *WaylandConnection,
     rect: types.Rect,
 ) !ImageBuffer {
-    const full = try captureOutput(allocator, conn);
+    var full = try captureOutput(allocator, conn);
+    defer full.deinit(allocator);
     const r = contentRect(rect);
     return full.crop(allocator, @intCast(r.x), @intCast(r.y), @intCast(r.w), @intCast(r.h));
 }
@@ -151,7 +151,8 @@ pub fn captureToPng(
     rect: types.Rect,
     filepath: []const u8,
 ) !void {
-    const img = try captureRegion(allocator, conn, rect);
+    var img = try captureRegion(allocator, conn, rect);
+    defer img.deinit(allocator);
     var png_buf = try util.PngBufferWriter.init(allocator, 1024 * 1024);
     defer png_buf.deinit();
     try png.writePng(allocator, png_buf.writer(), img);

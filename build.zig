@@ -73,6 +73,22 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    // Standalone stitching CLI (independent of the GUI binary), for 1:1
+    // comparison against image-cat/stitch_experiment.py.
+    const stitch_cli_module = b.createModule(.{
+        .root_source_file = b.path("src/stitch_cli_main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    stitch_cli_module.addImport("c", c_module);
+    stitch_cli_module.linkSystemLibrary("png16", .{});
+    stitch_cli_module.linkSystemLibrary("z", .{});
+    const stitch_cli_exe = b.addExecutable(.{
+        .name = "pinshot-stitch",
+        .root_module = stitch_cli_module,
+    });
+    b.installArtifact(stitch_cli_exe);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the application");

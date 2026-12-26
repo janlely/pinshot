@@ -7,6 +7,8 @@ const stitch = @import("stitch.zig");
 const annotate = @import("annotate.zig");
 const svg = @import("svg.zig");
 const icons = @import("icons");
+const png = @import("png.zig");
+const util = @import("util.zig");
 
 const WaylandConnection = wayland_mod.WaylandConnection;
 
@@ -71,6 +73,10 @@ const PAD: f64 = 8;
 const SUB_H: f64 = 36;
 const TOOLBAR_GAP: f64 = 8; // vertical gap between the selection and the toolbar
 const ICON: f64 = 24; // rendered icon content size, centered in the button
+const SIG_STEP: u32 = 8; // horizontal decimation for the scroll-change signature
+const MIN_SHIFT_RATIO: f64 = 0.40; // stitch once scrolled >= 40% of the frame height
+const SCROLL_ALIGNED_MAD: f64 = 60.0; // fg-weighted MAD below which the view is still "aligned"
+const MAX_SCROLL_PX: u32 = 20000; // safety cap for auto-capture output height
 
 fn clamp(v: f64, lo: f64, hi: f64) f64 {
     return @max(lo, @min(hi, v));
@@ -121,6 +127,70 @@ fn mapKeyToChar(key: u32) ?u8 {
     };
 }
 
+fn fgray(r: u32, g: u32, b: u32) u8 {
+    return @intCast(@min(255, (r * 299 + g * 587 + b * 114 + 500) / 1000));
+}
+
+/// Grayscale signature for the vertical-scroll gate: horizontally decimated
+/// only, keeping full vertical resolution. Decimating Y by SIG_STEP caused the
+/// gate to misfire whenever the scroll was not a multiple of SIG_STEP (e.g.
+/// 92px landed at 88 or 96, a 4px residual that read as "not aligned").
+fn frameSignature(allocator: std.mem.Allocator, img: types.ImageBuffer, xstep: u32) ![]u8 {
+    const w = img.width / xstep;
+    const h = img.height;
+    if (w == 0 or h == 0) return error.InvalidImage;
+    const sig = try allocator.alloc(u8, w * h);
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        const row = img.row(y);
+        const base = y * w;
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const i = x * xstep * 4;
+            if (i + 2 >= row.len) break;
+            sig[base + x] = fgray(row[i], row[i + 1], row[i + 2]);
+        }
+    }
+    return sig;
+}
+
+/// Decide whether the view has scrolled by at least `min_shift_rows` vertical
+/// pixels since `prev` was captured.
+///
+/// Robust on sparse/light pages (where a full-range argmin can lock onto a
+/// wrong large offset): we only try small shifts (<= min_shift_rows) and check
+/// whether any of them still aligns the two frames. If none does, the content
+/// has moved past min_shift_rows. The alignment score is foreground-weighted
+/// by pixel darkness so the near-white background is ignored.
+fn scrolledPastMin(prev: []const u8, cur: []const u8, w: u32, h: u32, min_shift_rows: u32) bool {
+    const max_d = @min(min_shift_rows, h -| 1);
+    var best: f64 = std.math.floatMax(f64);
+    var d: u32 = 0;
+    while (d <= max_d) : (d += 1) {
+        const rows = h - d;
+        if (rows == 0) break;
+        var wsum: u64 = 0;
+        var wtot: u64 = 0;
+        var r: u32 = 0;
+        while (r < rows) : (r += 1) {
+            const cy = r * w;
+            const py = (d + r) * w;
+            var c_: u32 = 0;
+            while (c_ < w) : (c_ += 1) {
+                const av: u32 = prev[py + c_];
+                const bv: u32 = cur[cy + c_];
+                const diff: u32 = if (av > bv) av - bv else bv - av;
+                const weight: u32 = 255 - av; // darkness of the reference pixel
+                wsum += diff * weight;
+                wtot += weight;
+            }
+        }
+        const mad = @as(f64, @floatFromInt(wsum)) / @as(f64, @floatFromInt(wtot + 1));
+        if (mad < best) best = mad;
+    }
+    return best > SCROLL_ALIGNED_MAD;
+}
+
 pub const SelectionOverlay = struct {
     conn: *WaylandConnection,
     surface: ?*c.wl_surface,
@@ -155,6 +225,10 @@ pub const SelectionOverlay = struct {
     last_confident: bool,
     pending_capture: bool,
     first_capture_done: bool,
+    last_sig: ?[]u8,
+    frame_dump_dir: ?[]u8,
+    frame_dump_count: u32,
+    last_dump_ms: u64,
 
     // ---- Annotation state ----
     annotations: std.ArrayList(annotate.Annotation),
@@ -189,6 +263,10 @@ pub const SelectionOverlay = struct {
             .frame_count = 0,
             .accumulated = null, .stitch_results = null, .last_result = null,
             .last_confident = false, .pending_capture = false, .first_capture_done = false,
+            .last_sig = null,
+            .frame_dump_dir = null,
+            .frame_dump_count = 0,
+            .last_dump_ms = 0,
             .annotations = std.ArrayList(annotate.Annotation).empty,
             .draft = null,
             .active_tool = null,
@@ -213,6 +291,7 @@ pub const SelectionOverlay = struct {
         self.disposeAccumulated();
         self.discardDraft();
         self.text_buf.deinit(self.allocator);
+        if (self.frame_dump_dir) |d| self.allocator.free(d);
         for (self.annotations.items) |*ann| ann.deinit(self.allocator);
         self.annotations.deinit(self.allocator);
         if (self.cairo_cr) |cr| c.cairo_destroy(cr);
@@ -235,6 +314,7 @@ pub const SelectionOverlay = struct {
         try self.conn.roundtrip();
         try self.allocBuffers();
         self.setupCursorTheme();
+        self.setupFrameDump();
         while (!self.should_close and self.state != .Done) {
             if (self.dirty) {
                 self.render();
@@ -244,10 +324,12 @@ pub const SelectionOverlay = struct {
                 self.pending_capture = false;
                 self.captureAndStitch();
             }
-            // Wake periodically while typing so the text cursor can blink.
-            const timeout: i32 = if (self.editing_text) 200 else -1;
+            // Wake periodically while typing (cursor blink) or in scroll mode
+            // (auto-capture polling).
+            const timeout: i32 = if (self.editing_text) 200 else if (self.state == .ScrollingCapture) 150 else -1;
             try self.dispatchTimed(timeout);
             if (self.editing_text) self.updateBlink();
+            if (self.state == .ScrollingCapture) self.maybeAutoCapture();
         }
         if (self.state == .Done and self.pending_action != .Cancel) return self.getSelection();
         return null;
@@ -861,10 +943,75 @@ pub const SelectionOverlay = struct {
             res.deinit(self.allocator);
             self.stitch_results = null;
         }
+        if (self.last_sig) |s| {
+            self.allocator.free(s);
+            self.last_sig = null;
+        }
         self.last_result = null;
         self.last_confident = false;
         self.frame_count = 0;
         self.first_capture_done = false;
+    }
+
+    // ---- Frame-capture debug (opt-in via PINSHOT_DEBUG_FRAMES) ----
+    fn setupFrameDump(self: *SelectionOverlay) void {
+        const env = std.c.getenv("PINSHOT_DEBUG_FRAMES") orelse return;
+        if (std.mem.span(env).len == 0) return;
+
+        var dir: []const u8 = ".frames";
+        if (std.c.getenv("PINSHOT_FRAME_DIR")) |d| {
+            const s = std.mem.span(d);
+            if (s.len > 0) dir = s;
+        }
+        const dir_z = self.allocator.allocSentinel(u8, dir.len, 0) catch return;
+        defer self.allocator.free(dir_z);
+        @memcpy(dir_z[0..dir.len], dir);
+        _ = c.mkdir(@ptrCast(dir_z.ptr), 0o755);
+
+        self.frame_dump_dir = self.allocator.dupe(u8, dir) catch null;
+        std.debug.print("pinshot: dumping captured frames to '{s}'\n", .{dir});
+
+        // Truncate stats.log so a fresh run never mixes with the previous one.
+        var sbuf: [512]u8 = undefined;
+        const slog = std.fmt.bufPrint(&sbuf, "{s}/stats.log", .{dir}) catch return;
+        sbuf[slog.len] = 0;
+        const f = c.fopen(@ptrCast(slog.ptr), "w");
+        if (f != null) _ = c.fclose(f);
+    }
+
+    /// Dump a captured frame to `<dir>/f_<N>.png` and append one line to
+    /// `<dir>/stats.log` with timing + overlap info.
+    fn recordFrame(self: *SelectionOverlay, frame: types.ImageBuffer, overlap: u32, score: f64, confident: bool, total: u32) void {
+        const dir = self.frame_dump_dir orelse return;
+        const idx = self.frame_dump_count;
+        self.frame_dump_count += 1;
+
+        var pbuf: [512]u8 = undefined;
+        const pfile = std.fmt.bufPrint(&pbuf, "{s}/f_{d:0>6}.png", .{ dir, idx }) catch return;
+        pbuf[pfile.len] = 0;
+        var png_buf = util.PngBufferWriter.init(self.allocator, 1024 * 1024) catch return;
+        defer png_buf.deinit();
+        png.writePng(self.allocator, png_buf.writer(), frame) catch return;
+        util.writeFile(pfile, png_buf.items()) catch {};
+
+        var ts: c.struct_timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
+        const ms: u64 = @as(u64, @intCast(ts.tv_sec)) * 1000 + @as(u64, @intCast(ts.tv_nsec)) / 1_000_000;
+        const delta: u64 = if (self.last_dump_ms != 0) ms -| self.last_dump_ms else 0;
+        self.last_dump_ms = ms;
+
+        var sbuf: [512]u8 = undefined;
+        const slog = std.fmt.bufPrint(&sbuf, "{s}/stats.log", .{dir}) catch return;
+        sbuf[slog.len] = 0;
+
+        var line: [256]u8 = undefined;
+        const l = std.fmt.bufPrint(&line, "frame={d} dt_ms={d} overlap={d} score={d:.3} conf={d} total={d}\n", .{
+            idx, delta, overlap, score, @intFromBool(confident), total,
+        }) catch return;
+        const f = c.fopen(@ptrCast(slog.ptr), "a");
+        if (f == null) return;
+        _ = c.fwrite(l.ptr, 1, l.len, f);
+        _ = c.fclose(f);
     }
 
     fn firstCapture(self: *SelectionOverlay) void {
@@ -882,23 +1029,16 @@ pub const SelectionOverlay = struct {
         self.frame_count = 1;
         self.first_capture_done = true;
         self.dirty = true;
+        self.rememberSignature(img);
+        self.recordFrame(img, 0, 0.0, false, img.height);
         std.debug.print("Scroll capture started: frame 1 = {d}x{d}\n", .{ img.width, img.height });
     }
 
-    fn captureAndStitch(self: *SelectionOverlay) void {
-        if (!self.first_capture_done) {
-            self.firstCapture();
-            return;
-        }
-        const rect = self.getSelection() orelse return;
-        var new_img = capture_mod.captureRegionContent(self.allocator, self.conn, rect) catch |err| {
-            std.debug.print("Frame capture failed: {}\n", .{err});
-            return;
-        };
-        defer new_img.deinit(self.allocator);
-
+    /// Stitch a freshly-captured frame onto the accumulated buffer. The frame's
+    /// pixels are copied, so the caller keeps ownership of `frame`.
+    fn stitchFrame(self: *SelectionOverlay, frame: types.ImageBuffer) void {
         var acc = self.accumulated orelse return;
-        const stitched = stitch.stitchTwoImages(self.allocator, acc, new_img, .{}) catch |err| {
+        const stitched = stitch.stitchTwoImages(self.allocator, acc, frame, .{}) catch |err| {
             std.debug.print("Stitch failed: {}\n", .{err});
             return;
         };
@@ -912,11 +1052,74 @@ pub const SelectionOverlay = struct {
         }
         self.frame_count += 1;
         self.dirty = true;
+        self.recordFrame(frame, stitched.result.overlap, stitched.result.score, stitched.result.confident, self.accumulated.?.height);
 
         std.debug.print(
             "Frame {d}: overlap={d}px score={d:.2} confident={} total={d}px\n",
             .{ self.frame_count, stitched.result.overlap, stitched.result.score, stitched.result.confident, self.accumulated.?.height },
         );
+    }
+
+    fn captureAndStitch(self: *SelectionOverlay) void {
+        if (!self.first_capture_done) {
+            self.firstCapture();
+            return;
+        }
+        const rect = self.getSelection() orelse return;
+        var new_img = capture_mod.captureRegionContent(self.allocator, self.conn, rect) catch |err| {
+            std.debug.print("Frame capture failed: {}\n", .{err});
+            return;
+        };
+        defer new_img.deinit(self.allocator);
+        self.stitchFrame(new_img);
+        self.rememberSignature(new_img);
+    }
+
+    /// Store a decimated grayscale signature of the most recent view so the
+    /// auto-capture loop can tell cheaply whether the content scrolled.
+    fn rememberSignature(self: *SelectionOverlay, img: types.ImageBuffer) void {
+        if (self.last_sig) |s| self.allocator.free(s);
+        self.last_sig = frameSignature(self.allocator, img, SIG_STEP) catch null;
+    }
+
+    /// Auto-capture tick: grab a frame and decide whether it's worth stitching.
+    ///
+    /// The decision is shift-based and thus adaptive to scroll speed: we
+    /// estimate how far the view actually scrolled (in pixels) from a
+    /// downsampled signature, and only stitch once it has moved
+    /// MIN_SHIFT_RATIO of the frame height — giving a stable ~60% overlap
+    /// regardless of whether the user scrolls fast or slow.
+    fn maybeAutoCapture(self: *SelectionOverlay) void {
+        if (!self.first_capture_done) return;
+        if (self.accumulated) |acc| {
+            if (acc.height >= MAX_SCROLL_PX) return;
+        }
+        const rect = self.getSelection() orelse return;
+        var frame = capture_mod.captureRegionContent(self.allocator, self.conn, rect) catch return;
+
+        const sig = frameSignature(self.allocator, frame, SIG_STEP) catch {
+            frame.deinit(self.allocator);
+            return;
+        };
+
+        if (self.last_sig) |prev| {
+            const sig_w = frame.width / SIG_STEP;
+            const sig_h = frame.height;
+            const min_shift_px: u32 = @intFromFloat(@as(f64, @floatFromInt(frame.height)) * MIN_SHIFT_RATIO);
+            const min_shift_rows = @max(1, min_shift_px);
+            if (!scrolledPastMin(prev, sig, sig_w, sig_h, min_shift_rows)) {
+                // Not scrolled enough yet — the view is still aligned at some
+                // small shift, so keep waiting.
+                self.allocator.free(sig);
+                frame.deinit(self.allocator);
+                return;
+            }
+        }
+
+        self.stitchFrame(frame);
+        frame.deinit(self.allocator);
+        if (self.last_sig) |prev| self.allocator.free(prev);
+        self.last_sig = sig;
     }
 };
 

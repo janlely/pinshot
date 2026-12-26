@@ -9,7 +9,7 @@ scroll-capture stitching, written in [Zig](https://ziglang.org/).
 - **Annotation** — freehand pencil, rectangle, ellipse, line, arrow, mosaic
   (pixelation) and text, each with a sub-toolbar for stroke size, opacity and
   color, plus an undo stack.
-- **Output** — save to `~/Pictures/screenshots` and copy to the clipboard as
+- **Output** — save to `~/Pictures/pinshot` and copy to the clipboard as
   `image/png`.
 - **Scroll capture** — lock a fixed region, scroll the page and stitch the
   captured frames vertically with a foreground-weighted MAE overlap search.

@@ -130,20 +130,31 @@ pub const Annotation = struct {
 };
 
 // ---- Stitch options ----
+/// Mirrors image-cat/stitch_experiment.py's StitchConfig.
 pub const StitchOptions = struct {
-    min_overlap_ratio: f32 = 0.3,
-    max_overlap_ratio: f32 = 0.95,
+    min_overlap_ratio: f32 = 0.25,
+    max_overlap_ratio: f32 = 0.98,
+    search_radius_px: u32 = 96,
     diff_thresh: u8 = 5,
+    grad_thresh: u8 = 18,
     fg_weight: f32 = 5.0,
     bg_weight: f32 = 0.2,
-    otsu_reverse: bool = true,
-    top_crop: u32 = 0,
-    bottom_crop: u32 = 0,
+    min_confidence: f32 = 0.35,
+    max_score_warn: f64 = 22.0,
+    top_crop: u32 = 0, // top_exclude_px
+    bottom_crop: u32 = 0, // bottom_exclude_px
 };
+
+pub const StitchStatus = enum { Matched, LowConfidence, FallbackConcat };
 
 pub const OverlapResult = struct {
     overlap: u32,
+    coarse_overlap: u32,
     score: f64,
+    second_score: f64,
+    margin_ratio: f64,
+    status: StitchStatus,
+    /// true when status == .Matched (kept for the overlay's "low overlap" hint)
     confident: bool,
 };
 
