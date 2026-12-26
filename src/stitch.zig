@@ -86,10 +86,83 @@ fn imageToGray(allocator: std.mem.Allocator, img: ImageBuffer) ![]u8 {
     return gray;
 }
 
+/// Box-average a grayscale image by `d`×`d` blocks. Only the first `h` rows are
+/// considered (the rows actually used by the overlap search).
+fn downsampleGray(
+    allocator: std.mem.Allocator,
+    gray: []const u8,
+    w: u32,
+    h: u32,
+    d: u32,
+) ![]u8 {
+    const cw = w / d;
+    const ch = h / d;
+    const out = try allocator.alloc(u8, cw * ch);
+    var cy: u32 = 0;
+    while (cy < ch) : (cy += 1) {
+        var cx: u32 = 0;
+        while (cx < cw) : (cx += 1) {
+            var sum: u32 = 0;
+            var cnt: u32 = 0;
+            var yy: u32 = cy * d;
+            const yy_end = @min(cy * d + d, h);
+            while (yy < yy_end) : (yy += 1) {
+                var xx: u32 = cx * d;
+                const xx_end = @min(cx * d + d, w);
+                while (xx < xx_end) : (xx += 1) {
+                    sum += gray[yy * w + xx];
+                    cnt += 1;
+                }
+            }
+            out[cy * cw + cx] = @intCast(@min(255, sum / cnt));
+        }
+    }
+    return out;
+}
+
+const SearchResult = struct { overlap: u32, score: f64, confident: bool };
+
+/// Run the overlap search over [max_overlap, min_overlap] (descending) on the
+/// given (possibly downsampled) grayscale + mask planes.
+fn searchRange(
+    allocator: std.mem.Allocator,
+    gray1: []const u8, mask1: []const u8, h1: u32,
+    gray2: []const u8, mask2: []const u8, h2: u32,
+    w: u32,
+    max_overlap: u32,
+    min_overlap: u32,
+    opts: StitchOptions,
+) !?SearchResult {
+    var best_overlap: u32 = 0;
+    var best_score: f64 = std.math.floatMax(f64);
+    var scores = std.ArrayList(f64).initCapacity(allocator, 64) catch return error.OutOfMemory;
+    defer scores.deinit(allocator);
+
+    var candidate: u32 = max_overlap;
+    while (candidate >= min_overlap) : (candidate -= 1) {
+        const score = try computeWeightedMAE(gray1, mask1, h1, gray2, mask2, h2, w, candidate, opts);
+        try scores.append(allocator, score);
+        if (score < best_score) {
+            best_score = score;
+            best_overlap = candidate;
+        }
+    }
+    if (best_overlap == 0) return null;
+
+    var score_sum: f64 = 0;
+    for (scores.items) |s| score_sum += s;
+    const avg_score = score_sum / @as(f64, @floatFromInt(scores.items.len));
+    return .{ .overlap = best_overlap, .score = best_score, .confident = best_score < avg_score * 0.7 };
+}
+
 /// Find the best overlap between two images using foreground-weighted MAE.
 ///
 /// img1 is the top image, img2 is the bottom image.
 /// Returns the overlap height and score, or null if no valid overlap.
+///
+/// This is coarse-to-fine: a cheap pass on 1/d-scaled planes locates the best
+/// overlap, then a full-resolution pass refines it inside a small window, so the
+/// cost is proportional to the window rather than the whole candidate range.
 pub fn findBestOverlap(
     allocator: std.mem.Allocator,
     img1: ImageBuffer,
@@ -112,57 +185,57 @@ pub fn findBestOverlap(
         return null;
     }
 
-    // Convert to grayscale
+    // Convert to grayscale + foreground masks (cheap relative to the search).
     const gray1 = try imageToGray(allocator, img1);
     defer allocator.free(gray1);
     const gray2 = try imageToGray(allocator, img2);
     defer allocator.free(gray2);
 
-    // Generate foreground masks (use top image for mask1, bottom for mask2)
     const mask1 = try createFgMask(allocator, gray1, opts.otsu_reverse);
     defer allocator.free(mask1);
     const mask2 = try createFgMask(allocator, gray2, opts.otsu_reverse);
     defer allocator.free(mask2);
 
-    var best_overlap: u32 = 0;
-    var best_score: f64 = std.math.floatMax(f64);
-    var scores = std.ArrayList(f64).initCapacity(allocator, 16) catch return error.OutOfMemory;
-    defer scores.deinit(allocator);
+    const d: u32 = if (w >= 160) 4 else if (w >= 40) 2 else 1;
 
-    // Search from large overlap to small (prefer more overlap)
-    var candidate: u32 = max_overlap;
-    while (candidate >= min_overlap) : (candidate -= 1) {
-        const score = try computeWeightedMAE(
-            gray1, mask1, h1,
-            gray2, mask2, h2,
-            w, candidate,
-            opts,
-        );
-        try scores.append(allocator, score);
+    if (d > 1) {
+        const cw = w / d;
+        const ch1 = h1 / d;
+        const ch2 = h2 / d;
+        const cmin: u32 = @max(1, min_overlap / d);
+        const cmax: u32 = max_overlap / d;
 
-        if (score < best_score) {
-            best_score = score;
-            best_overlap = candidate;
+        if (ch1 != 0 and ch2 != 0 and cmin <= cmax) {
+            const cgray1 = try downsampleGray(allocator, gray1, w, h1, d);
+            defer allocator.free(cgray1);
+            const cgray2 = try downsampleGray(allocator, gray2, w, h2, d);
+            defer allocator.free(cgray2);
+
+            const cmask1 = try createFgMask(allocator, cgray1, opts.otsu_reverse);
+            defer allocator.free(cmask1);
+            const cmask2 = try createFgMask(allocator, cgray2, opts.otsu_reverse);
+            defer allocator.free(cmask2);
+
+            if (try searchRange(allocator, cgray1, cmask1, ch1, cgray2, cmask2, ch2, cw, cmax, cmin, opts)) |coarse| {
+                const center = coarse.overlap * d;
+                const window = d * 2;
+                var lo: u32 = if (center >= window) center - window else 0;
+                var hi: u32 = center + window;
+                if (lo < min_overlap) lo = min_overlap;
+                if (hi > max_overlap) hi = max_overlap;
+                if (hi < lo) hi = lo;
+                if (try searchRange(allocator, gray1, mask1, h1, gray2, mask2, h2, w, hi, lo, opts)) |fine| {
+                    return OverlapResult{ .overlap = fine.overlap, .score = fine.score, .confident = coarse.confident };
+                }
+            }
         }
     }
 
-    if (best_overlap == 0) {
-        return null;
+    // Exhaustive fallback (also used when the images are too small to decimate).
+    if (try searchRange(allocator, gray1, mask1, h1, gray2, mask2, h2, w, max_overlap, min_overlap, opts)) |r| {
+        return OverlapResult{ .overlap = r.overlap, .score = r.score, .confident = r.confident };
     }
-
-    // Determine confidence: best score should be significantly better than average
-    var score_sum: f64 = 0;
-    for (scores.items) |s| {
-        score_sum += s;
-    }
-    const avg_score = score_sum / @as(f64, @floatFromInt(scores.items.len));
-    const confident = best_score < avg_score * 0.7;
-
-    return OverlapResult{
-        .overlap = best_overlap,
-        .score = best_score,
-        .confident = confident,
-    };
+    return null;
 }
 
 /// Compute weighted MAE between bottom of img1 and top of img2 for a given overlap.
@@ -473,4 +546,36 @@ test "stitch multiple" {
     try testing.expect(result.image.height > h);
     try testing.expect(result.image.height <= h * 3);
     try testing.expectEqual(@as(usize, 2), result.results.items.len);
+}
+test "find overlap coarse-to-fine on a wide image" {
+    const allocator = testing.allocator;
+    const w: u32 = 400;
+    const h: u32 = 200;
+
+    // img1: per-row grey ramp (grey == y), so rows are unambiguous.
+    const img1 = try makeTestImage(allocator, w, h, struct {
+        fn f(_: u32, y: u32) [3]u8 {
+            return .{ @intCast(y), @intCast(y), @intCast(y) };
+        }
+    }.f);
+    defer allocator.free(img1.data);
+
+    // img2: top 100 rows match img1 rows 100..200; the rest is a flat color.
+    const img2 = try makeTestImage(allocator, w, h, struct {
+        fn f(_: u32, y: u32) [3]u8 {
+            if (y < 100) {
+                const v: u32 = y + 100;
+                return .{ @intCast(v), @intCast(v), @intCast(v) };
+            }
+            return .{ 200, 200, 200 };
+        }
+    }.f);
+    defer allocator.free(img2.data);
+
+    const opts = StitchOptions{ .min_overlap_ratio = 0.3 };
+    const result = try findBestOverlap(allocator, img1, img2, opts);
+    try testing.expect(result != null);
+    const r = result.?;
+    try testing.expect(r.overlap >= 85 and r.overlap <= 115);
+    try testing.expect(r.score < 30.0);
 }

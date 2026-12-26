@@ -408,12 +408,6 @@ pub const SelectionOverlay = struct {
                     c.cairo_set_line_width(cr, 2);
                     c.cairo_rectangle(cr, sx, sy, sw, sh);
                     c.cairo_stroke(cr);
-                    c.cairo_set_source_rgba(cr, 0.2, 0.6, 1.0, 0.7);
-                    c.cairo_set_line_width(cr, 1);
-                    c.cairo_set_dash(cr, &[_]f64{ 5, 5 }, 2, 0);
-                    c.cairo_rectangle(cr, sx + 1, sy + 1, sw - 2, sh - 2);
-                    c.cairo_stroke(cr);
-                    _ = c.cairo_set_dash(cr, null, 0, 0);
                 }
             }
 
