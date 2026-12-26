@@ -97,7 +97,7 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
         // incrementally in the overlay; this is just save + clipboard).
         // The result image and stitch-results lists stay owned by the
         // overlay (freed by its deinit); we only borrow them here.
-        if (action == .ScrollSS) {
+        if (action == .ScrollSS or action == .ScrollCopy) {
             var result_img = overlay.getResultImage() orelse {
                 std.debug.print("No scroll-capture result\n", .{});
                 return;
@@ -105,21 +105,23 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
             // Bake annotations drawn before entering scroll mode, offset by the
             // border ring that scroll captures crop out of every frame.
             try annotate.compositeAll(allocator, &result_img, overlay.getAnnotations(), sel.x + capture_mod.BorderRing, sel.y + capture_mod.BorderRing);
-            const home = std.c.getenv("HOME") orelse "/tmp";
-            const save_dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/screenshots", .{home});
-            _ = c.mkdir(@ptrCast(save_dir.ptr), 0o755);
 
             for (overlay.getStitchResults(), 0..) |r, idx| {
                 std.debug.print("  Segment {d}: overlap={d}, score={d:.2}, confident={}\n", .{ idx + 2, r.overlap, r.score, r.confident });
             }
 
-            const ts = @as(u64, @bitCast(c.time(null)));
-            const path = try std.fmt.allocPrint(allocator, "{s}/pinshot_stitch_{d}.png", .{ save_dir, ts });
-            var png_buf = try util.PngBufferWriter.init(allocator, 1024 * 1024);
-            defer png_buf.deinit();
-            try png.writePng(allocator, png_buf.writer(), result_img);
-            try util.writeFile(path, png_buf.items());
-            std.debug.print("Stitched and saved: {s} ({d}x{d})\n", .{ path, result_img.width, result_img.height });
+            if (action == .ScrollSS) {
+                const home = std.c.getenv("HOME") orelse "/tmp";
+                const save_dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/screenshots", .{home});
+                _ = c.mkdir(@ptrCast(save_dir.ptr), 0o755);
+                const ts = @as(u64, @bitCast(c.time(null)));
+                const path = try std.fmt.allocPrint(allocator, "{s}/pinshot_stitch_{d}.png", .{ save_dir, ts });
+                var png_buf = try util.PngBufferWriter.init(allocator, 1024 * 1024);
+                defer png_buf.deinit();
+                try png.writePng(allocator, png_buf.writer(), result_img);
+                try util.writeFile(path, png_buf.items());
+                std.debug.print("Stitched and saved: {s} ({d}x{d})\n", .{ path, result_img.width, result_img.height });
+            }
 
             clipboard.copyToClipboard(allocator, result_img) catch {};
             std.debug.print("Copied to clipboard\n", .{});

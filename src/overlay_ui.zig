@@ -11,7 +11,7 @@ const icons = @import("icons");
 const WaylandConnection = wayland_mod.WaylandConnection;
 
 const State = enum { Idle, Selecting, Annotating, ScrollingCapture, Done };
-const Action = enum { None, Save, Copy, ScrollSS, Cancel };
+const Action = enum { None, Save, Copy, ScrollSS, ScrollCopy, Cancel };
 const BtnRect = struct { x: f64, y: f64, w: f64, h: f64 };
 
 const INK = svg.Rgb{ .r = 0.0, .g = 0.0, .b = 0.0 };
@@ -33,6 +33,7 @@ const BtnKind = enum {
     copy,
     scroll,
     strip_save,
+    strip_copy,
     strip_add,
     strip_cancel,
 };
@@ -42,7 +43,7 @@ const ANNOTATE_KINDS = [_]BtnKind{
     .tool_arrow,   .tool_mosaic, .tool_text,
     .undo,         .exit,        .save,         .copy,         .scroll,
 };
-const STRIP_KINDS = [_]BtnKind{ .strip_save, .strip_add, .strip_cancel };
+const STRIP_KINDS = [_]BtnKind{ .strip_save, .strip_copy, .strip_add, .strip_cancel };
 
 const SubHit = union(enum) { size, alpha, color: usize };
 const Slider = enum { size, alpha };
@@ -649,7 +650,7 @@ pub const SelectionOverlay = struct {
         };
     }
 
-    fn stripRects(self: *SelectionOverlay) [3]struct { x: i32, y: i32, w: i32, h: i32 } {
+    fn stripRects(self: *SelectionOverlay) [4]struct { x: i32, y: i32, w: i32, h: i32 } {
         const geo = self.stripGeom();
         const bx: i32 = @intFromFloat(geo.tb_x);
         const by: i32 = @intFromFloat(geo.btn_y);
@@ -660,6 +661,7 @@ pub const SelectionOverlay = struct {
             .{ .x = bx, .y = by, .w = bw, .h = bh },
             .{ .x = bx + bw + gap, .y = by, .w = bw, .h = bh },
             .{ .x = bx + 2 * (bw + gap), .y = by, .w = bw, .h = bh },
+            .{ .x = bx + 3 * (bw + gap), .y = by, .w = bw, .h = bh },
         };
     }
 
@@ -851,7 +853,7 @@ pub const SelectionOverlay = struct {
                 self.setStripInputRegion();
                 self.applyCursor();
             },
-            .strip_save, .strip_add, .strip_cancel => {},
+            .strip_save, .strip_copy, .strip_add, .strip_cancel => {},
         }
     }
 
@@ -936,7 +938,7 @@ fn iconSvg(kind: BtnKind) ?[]const u8 {
         .tool_text => icons.letter_a,
         .undo => icons.recall,
         .save, .strip_save => icons.save,
-        .copy => icons.copy,
+        .copy, .strip_copy => icons.copy,
         .scroll => icons.scroll,
         .strip_add => icons.add,
         .exit, .strip_cancel => null,
@@ -1073,6 +1075,11 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
                     switch (kind) {
                         .strip_save => {
                             self.pending_action = .ScrollSS;
+                            self.state = .Done;
+                            self.setInteractiveInputRegion();
+                        },
+                        .strip_copy => {
+                            self.pending_action = .ScrollCopy;
                             self.state = .Done;
                             self.setInteractiveInputRegion();
                         },
