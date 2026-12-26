@@ -10,6 +10,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Icons live in `icons/` (outside the main module's `src/` package root),
+    // so they are embedded through a dedicated module rooted at `icons/`.
+    const icons_module = b.createModule(.{
+        .root_source_file = b.path("icons/icons.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    root_module.addImport("icons", icons_module);
+
     // Translate C headers
     const translate_c = b.addTranslateC(.{
         .root_source_file = b.path("src/bridge.h"),
@@ -125,4 +134,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_annotate_tests = b.addRunArtifact(annotate_tests);
     test_step.dependOn(&run_annotate_tests.step);
+
+    // SVG icon renderer test (needs the C bridge + Cairo)
+    const svg_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/svg.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    svg_test_mod.addImport("c", c_module);
+    svg_test_mod.linkSystemLibrary("cairo", .{});
+    const svg_tests = b.addTest(.{
+        .root_module = svg_test_mod,
+    });
+    const run_svg_tests = b.addRunArtifact(svg_tests);
+    test_step.dependOn(&run_svg_tests.step);
 }

@@ -101,6 +101,27 @@ fn drawText(cr: ?*c.cairo_t, anchor: types.Point, width: f64, text: []const u8) 
     _ = c.cairo_show_text(cr, @ptrCast(buf[0..].ptr));
 }
 
+/// Draw the blinking insertion caret used while a text annotation is being
+/// typed. Positioned right after the current text's advance.
+pub fn drawTextCursor(cr: ?*c.cairo_t, anchor: types.Point, width: f64, text: []const u8, color: Color, alpha: f64) void {
+    var buf: [256]u8 = undefined;
+    const n = @min(text.len, 255);
+    @memcpy(buf[0..n], text[0..n]);
+    buf[n] = 0;
+    c.cairo_select_font_face(cr, "Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_BOLD);
+    const font_size = @max(12.0, width * 2.0);
+    c.cairo_set_font_size(cr, font_size);
+    var ext: c.cairo_text_extents_t = undefined;
+    _ = c.cairo_text_extents(cr, @ptrCast(buf[0..].ptr), &ext);
+    const x = fpoint(anchor.x) + ext.x_advance + 2.0;
+    const y = fpoint(anchor.y);
+    c.cairo_set_source_rgba(cr, fcolor(color.r), fcolor(color.g), fcolor(color.b), alpha);
+    c.cairo_set_line_width(cr, @max(1.2, width * 0.2));
+    c.cairo_move_to(cr, x, y - font_size * 0.75);
+    c.cairo_line_to(cr, x, y + font_size * 0.15);
+    _ = c.cairo_stroke(cr);
+}
+
 /// Draw an annotation (or draft) with Cairo. Used both for the live overlay
 /// preview and (via compositeAll) for baking annotations into the final image.
 /// `points` are absolute overlay/screen coordinates.
@@ -224,6 +245,9 @@ fn pixelate(img: *types.ImageBuffer, p0: types.Point, p1: types.Point, origin_x:
     x1 = @max(0, @min(x1, w));
     y1 = @max(0, @min(y1, h));
 
+    // Classic mosaic: area-average (box) downscale to a coarse cell grid,
+    // then nearest-neighbor upscale — every cell is filled with the mean of
+    // the pixels it covered. Round to nearest for better color fidelity.
     const block = mosaicBlock(width);
     var by = y0;
     while (by < y1) : (by += block) {
@@ -248,9 +272,10 @@ fn pixelate(img: *types.ImageBuffer, p0: types.Point, p1: types.Point, origin_x:
                 }
             }
             if (cnt == 0) continue;
-            const a0: u8 = @intCast(sum0 / cnt);
-            const a1: u8 = @intCast(sum1 / cnt);
-            const a2: u8 = @intCast(sum2 / cnt);
+            const half = cnt / 2;
+            const a0: u8 = @intCast((sum0 + half) / cnt);
+            const a1: u8 = @intCast((sum1 + half) / cnt);
+            const a2: u8 = @intCast((sum2 + half) / cnt);
             yy = by;
             while (yy < ey) : (yy += 1) {
                 const row = img.row(@intCast(yy));

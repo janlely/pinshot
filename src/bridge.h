@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <poll.h>
 
 // Generated protocol headers
 #include "ext-image-capture-source-v1-client.h"

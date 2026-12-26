@@ -5,12 +5,18 @@ const wayland_mod = @import("wayland.zig");
 const capture_mod = @import("capture.zig");
 const stitch = @import("stitch.zig");
 const annotate = @import("annotate.zig");
+const svg = @import("svg.zig");
+const icons = @import("icons");
 
 const WaylandConnection = wayland_mod.WaylandConnection;
 
 const State = enum { Idle, Selecting, Annotating, ScrollingCapture, Done };
 const Action = enum { None, Save, Copy, ScrollSS, Cancel };
 const BtnRect = struct { x: f64, y: f64, w: f64, h: f64 };
+
+const INK = svg.Rgb{ .r = 0.0, .g = 0.0, .b = 0.0 };
+const ACCENT = svg.Rgb{ .r = 0.2, .g = 0.6, .b = 1.0 };
+const DISABLED = svg.Rgb{ .r = 0.72, .g = 0.72, .b = 0.72 };
 
 /// Identity of a toolbar button. Icons are drawn per kind; no text labels.
 const BtnKind = enum {
@@ -62,6 +68,8 @@ const BTN_H: f64 = 36;
 const BTN_GAP: f64 = 5;
 const PAD: f64 = 8;
 const SUB_H: f64 = 36;
+const TOOLBAR_GAP: f64 = 8; // vertical gap between the selection and the toolbar
+const ICON: f64 = 24; // rendered icon content size, centered in the button
 
 fn clamp(v: f64, lo: f64, hi: f64) f64 {
     return @max(lo, @min(hi, v));
@@ -159,6 +167,11 @@ pub const SelectionOverlay = struct {
     text_buf: std.ArrayList(u8),
     sub_layout: SubLayout,
     dragging_slider: ?Slider,
+    scroll_locked: bool,
+    cursor_visible: bool,
+    cursor_theme: ?*c.struct_wl_cursor_theme,
+    cursor_surface: ?*c.wl_surface,
+    pointer_serial: u32,
 
     const ShmSlot = struct { buffer: ?*c.wl_buffer, data: []u8, size: usize };
 
@@ -186,6 +199,11 @@ pub const SelectionOverlay = struct {
             .text_buf = std.ArrayList(u8).empty,
             .sub_layout = std.mem.zeroes(SubLayout),
             .dragging_slider = null,
+            .scroll_locked = false,
+            .cursor_visible = true,
+            .cursor_theme = null,
+            .cursor_surface = null,
+            .pointer_serial = 0,
             .should_close = false, .configured = false, .dirty = true, .allocator = allocator,
         };
     }
@@ -203,6 +221,8 @@ pub const SelectionOverlay = struct {
         if (self.shm_pool) |p| c.wl_shm_pool_destroy(p);
         if (self.pointer) |p| c.wl_pointer_destroy(p);
         if (self.keyboard) |k| c.wl_keyboard_destroy(k);
+        if (self.cursor_surface) |s| c.wl_surface_destroy(s);
+        if (self.cursor_theme) |t| c.wl_cursor_theme_destroy(t);
         if (self.layer_surface) |ls| c.zwlr_layer_surface_v1_destroy(ls);
         if (self.surface) |s| c.wl_surface_destroy(s);
     }
@@ -213,6 +233,7 @@ pub const SelectionOverlay = struct {
         try self.setupKeyboard();
         try self.conn.roundtrip();
         try self.allocBuffers();
+        self.setupCursorTheme();
         while (!self.should_close and self.state != .Done) {
             if (self.dirty) {
                 self.render();
@@ -222,7 +243,10 @@ pub const SelectionOverlay = struct {
                 self.pending_capture = false;
                 self.captureAndStitch();
             }
-            if (c.wl_display_dispatch(self.conn.display) < 0) return error.WaylandConnectionFailed;
+            // Wake periodically while typing so the text cursor can blink.
+            const timeout: i32 = if (self.editing_text) 200 else -1;
+            try self.dispatchTimed(timeout);
+            if (self.editing_text) self.updateBlink();
         }
         if (self.state == .Done and self.pending_action != .Cancel) return self.getSelection();
         return null;
@@ -266,6 +290,61 @@ pub const SelectionOverlay = struct {
         if (self.conn.seat == null) return;
         self.keyboard = c.wl_seat_get_keyboard(self.conn.seat);
         _ = c.wl_keyboard_add_listener(self.keyboard, &keyboardListener, self);
+    }
+
+    fn setupCursorTheme(self: *SelectionOverlay) void {
+        if (self.conn.shm == null or self.conn.compositor == null) return;
+        self.cursor_theme = c.wl_cursor_theme_load(null, 24, self.conn.shm);
+        self.cursor_surface = c.wl_compositor_create_surface(self.conn.compositor);
+    }
+
+    fn dispatchTimed(self: *SelectionOverlay, timeout_ms: i32) !void {
+        while (c.wl_display_prepare_read(self.conn.display) != 0) {
+            if (c.wl_display_dispatch_pending(self.conn.display) < 0) return error.WaylandConnectionFailed;
+        }
+        _ = c.wl_display_flush(self.conn.display);
+        var pfd = std.mem.zeroes(c.struct_pollfd);
+        pfd.fd = c.wl_display_get_fd(self.conn.display);
+        pfd.events = 0x0001; // POLLIN
+        if (c.poll(&pfd, 1, timeout_ms) < 0) return error.WaylandConnectionFailed;
+        _ = c.wl_display_read_events(self.conn.display);
+        if (c.wl_display_dispatch_pending(self.conn.display) < 0) return error.WaylandConnectionFailed;
+    }
+
+    fn updateBlink(self: *SelectionOverlay) void {
+        var ts: c.struct_timespec = undefined;
+        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
+        const ms: u64 = @as(u64, @intCast(ts.tv_sec)) * 1000 + @as(u64, @intCast(ts.tv_nsec)) / 1_000_000;
+        const visible = ((ms / 500) & 1) == 0;
+        if (visible != self.cursor_visible) {
+            self.cursor_visible = visible;
+            self.dirty = true;
+        }
+    }
+
+    fn applyCursor(self: *SelectionOverlay) void {
+        if (self.pointer == null or self.pointer_serial == 0) return;
+        if (self.cursor_theme == null or self.cursor_surface == null) return;
+        // Crosshair while selecting (idle/dragging) or drawing a marker;
+        // otherwise show the plain default arrow (the "original" pointer).
+        const crosshair = self.state == .Idle or self.state == .Selecting or (self.state == .Annotating and self.active_tool != null);
+        var cursor: [*c]c.struct_wl_cursor = null;
+        if (crosshair) {
+            cursor = c.wl_cursor_theme_get_cursor(self.cursor_theme, "crosshair");
+        } else {
+            cursor = c.wl_cursor_theme_get_cursor(self.cursor_theme, "left_ptr");
+            if (cursor == null) cursor = c.wl_cursor_theme_get_cursor(self.cursor_theme, "default");
+            if (cursor == null) cursor = c.wl_cursor_theme_get_cursor(self.cursor_theme, "arrow");
+        }
+        if (cursor == null) return;
+        const image = cursor.*.images[0];
+        if (image == null) return;
+        const buffer = c.wl_cursor_image_get_buffer(image);
+        if (buffer == null) return;
+        c.wl_pointer_set_cursor(self.pointer, self.pointer_serial, self.cursor_surface, @intCast(image.*.hotspot_x), @intCast(image.*.hotspot_y));
+        c.wl_surface_attach(self.cursor_surface, buffer, 0, 0);
+        c.wl_surface_damage_buffer(self.cursor_surface, 0, 0, @intCast(image.*.width), @intCast(image.*.height));
+        c.wl_surface_commit(self.cursor_surface);
     }
 
     // ---- SHM ----
@@ -339,7 +418,7 @@ pub const SelectionOverlay = struct {
 
             if (self.state == .Annotating) {
                 self.renderAnnotations(cr, sx, sy, sw, sh);
-                self.renderToolbar(cr, sx, sy, sh);
+                self.renderToolbar(cr, sx, sy, sw, sh);
             }
             if (self.state == .ScrollingCapture) self.renderStrip(cr, sx, sy, sw, sh);
         }
@@ -367,23 +446,32 @@ pub const SelectionOverlay = struct {
         }
         if (self.editing_text) {
             annotate.drawAnnotation(cr, .text, &[_]types.Point{self.text_anchor}, self.tool_color, self.tool_alpha, self.tool_width, self.text_buf.items);
+            if (self.cursor_visible) {
+                annotate.drawTextCursor(cr, self.text_anchor, self.tool_width, self.text_buf.items, self.tool_color, self.tool_alpha);
+            }
         }
 
         c.cairo_restore(cr);
     }
 
-    fn renderToolbar(self: *SelectionOverlay, cr: ?*c.cairo_t, sx: f64, sy: f64, sh: f64) void {
-        const count = ANNOTATE_KINDS.len;
-        const total_w = @as(f64, @floatFromInt(count)) * BTN_W + @as(f64, @floatFromInt(count - 1)) * BTN_GAP;
-        const tb_y = sy + sh + 8;
+    fn centeredToolbarX(self: *SelectionOverlay, sx: f64, sw: f64, total_w: f64) f64 {
         const max_x = @as(f64, @floatFromInt(self.width)) - total_w - 2 * PAD;
-        var tb_x = sx;
+        var tb_x = sx + (sw - total_w) / 2.0;
         if (tb_x < PAD) tb_x = PAD;
         if (tb_x > max_x) tb_x = max_x;
+        return tb_x;
+    }
+
+    fn renderToolbar(self: *SelectionOverlay, cr: ?*c.cairo_t, sx: f64, sy: f64, sw: f64, sh: f64) void {
+        const count = ANNOTATE_KINDS.len;
+        const total_w = @as(f64, @floatFromInt(count)) * BTN_W + @as(f64, @floatFromInt(count - 1)) * BTN_GAP;
+        const bg_y = sy + sh + TOOLBAR_GAP; // visible gap between selection and toolbar
+        const tb_y = bg_y + PAD;
+        const tb_x = self.centeredToolbarX(sx, sw, total_w);
 
         // White toolbar background.
         c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-        c.cairo_rectangle(cr, tb_x - PAD, tb_y - PAD, total_w + 2 * PAD, BTN_H + 2 * PAD);
+        c.cairo_rectangle(cr, tb_x - PAD, bg_y, total_w + 2 * PAD, BTN_H + 2 * PAD);
         _ = c.cairo_fill(cr);
 
         self.btn_count = count;
@@ -391,17 +479,15 @@ pub const SelectionOverlay = struct {
             const bx = tb_x + @as(f64, @floatFromInt(i)) * (BTN_W + BTN_GAP);
             self.btn_rects[i] = .{ .x = bx, .y = tb_y, .w = BTN_W, .h = BTN_H };
 
-            // Black button, no border.
-            c.cairo_set_source_rgba(cr, 0, 0, 0, 1);
-            c.cairo_rectangle(cr, bx, tb_y, BTN_W, BTN_H);
-            _ = c.cairo_fill(cr);
-            drawIcon(cr, kind, bx, tb_y, BTN_W, true);
-
             const active = if (self.active_tool) |t| (kind == toolBtnKind(t)) else false;
+            const disabled = kind == .scroll and self.scroll_locked;
+            const color = if (disabled) DISABLED else if (active) ACCENT else INK;
+            drawIcon(cr, kind, bx, tb_y, BTN_W, color);
+
             if (active) {
-                // Small white underline marks the selected tool.
-                c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-                c.cairo_rectangle(cr, bx + 10, tb_y + BTN_H - 4, BTN_W - 20, 2);
+                // Small accent underline marks the selected tool.
+                c.cairo_set_source_rgba(cr, ACCENT.r, ACCENT.g, ACCENT.b, 1);
+                c.cairo_rectangle(cr, bx + 10, tb_y + BTN_H - 3, BTN_W - 20, 2);
                 _ = c.cairo_fill(cr);
             }
         }
@@ -512,10 +598,7 @@ pub const SelectionOverlay = struct {
         for (STRIP_KINDS, 0..) |kind, i| {
             const bx = tb_x + @as(f64, @floatFromInt(i)) * (BTN_W + BTN_GAP);
             self.btn_rects[i] = .{ .x = bx, .y = tb_y, .w = BTN_W, .h = BTN_H };
-            c.cairo_set_source_rgba(cr, 0, 0, 0, 1);
-            c.cairo_rectangle(cr, bx, tb_y, BTN_W, BTN_H);
-            _ = c.cairo_fill(cr);
-            drawIcon(cr, kind, bx, tb_y, BTN_W, true);
+            drawIcon(cr, kind, bx, tb_y, BTN_W, INK);
         }
     }
 
@@ -555,10 +638,12 @@ pub const SelectionOverlay = struct {
     fn stripGeom(self: *SelectionOverlay) struct { tb_x: f64, btn_y: f64, text_x: f64, text_y: f64 } {
         const sx = @min(self.sel_start_x, self.sel_end_x);
         const sy = @min(self.sel_start_y, self.sel_end_y);
+        const sw = @abs(self.sel_end_x - self.sel_start_x);
         const sh = @abs(self.sel_end_y - self.sel_start_y);
+        const total_w = @as(f64, @floatFromInt(STRIP_KINDS.len)) * BTN_W + @as(f64, @floatFromInt(STRIP_KINDS.len - 1)) * BTN_GAP;
         return .{
-            .tb_x = sx,
-            .btn_y = sy + sh + 8,
+            .tb_x = self.centeredToolbarX(sx, sw, total_w),
+            .btn_y = sy + sh + TOOLBAR_GAP + PAD,
             .text_x = sx + 8,
             .text_y = @max(sy - 10, 20),
         };
@@ -723,6 +808,7 @@ pub const SelectionOverlay = struct {
         self.sel_start_y = self.pointer_y;
         self.sel_end_x = self.pointer_x;
         self.sel_end_y = self.pointer_y;
+        self.applyCursor();
     }
 
     fn exitProgram(self: *SelectionOverlay) void {
@@ -732,12 +818,15 @@ pub const SelectionOverlay = struct {
     }
 
     fn handleToolbarButton(self: *SelectionOverlay, kind: BtnKind) void {
+        if (kind == .scroll and self.scroll_locked) return;
         switch (kind) {
             .tool_pencil, .tool_rect, .tool_ellipse, .tool_line, .tool_arrow, .tool_mosaic, .tool_text => {
                 const k = toolKindOf(kind) orelse return;
                 self.cancelTextEditing();
                 self.active_tool = if (self.active_tool == k) null else k;
+                self.scroll_locked = true;
                 self.dirty = true;
+                self.applyCursor();
             },
             .undo => self.undoAnnotation(),
             .exit => {
@@ -760,6 +849,7 @@ pub const SelectionOverlay = struct {
                 self.state = .ScrollingCapture;
                 self.pending_capture = true;
                 self.setStripInputRegion();
+                self.applyCursor();
             },
             .strip_save, .strip_add, .strip_cancel => {},
         }
@@ -834,145 +924,48 @@ pub const SelectionOverlay = struct {
     }
 };
 
-// ---- Icon drawing (black/white monochrome vector glyphs) ----
-fn setIconColor(cr: ?*c.cairo_t, white: bool) void {
-    if (white) c.cairo_set_source_rgba(cr, 1, 1, 1, 1) else c.cairo_set_source_rgba(cr, 0, 0, 0, 1);
+// ---- Icon drawing ----
+fn iconSvg(kind: BtnKind) ?[]const u8 {
+    return switch (kind) {
+        .tool_pencil => icons.pen,
+        .tool_rect => icons.square,
+        .tool_ellipse => icons.circle,
+        .tool_line => icons.slash,
+        .tool_arrow => icons.arrow,
+        .tool_mosaic => icons.mosaic,
+        .tool_text => icons.letter_a,
+        .undo => icons.recall,
+        .save, .strip_save => icons.save,
+        .copy => icons.copy,
+        .scroll => icons.scroll,
+        .strip_add => icons.add,
+        .exit, .strip_cancel => null,
+    };
 }
 
-fn iconArrow(cr: ?*c.cairo_t, x0: f64, y0: f64, x1: f64, y1: f64) void {
-    c.cairo_move_to(cr, x0, y0);
-    c.cairo_line_to(cr, x1, y1);
-    _ = c.cairo_stroke(cr);
-    const dx = x1 - x0;
-    const dy = y1 - y0;
-    const len = std.math.hypot(dx, dy);
-    if (len < 0.5) return;
-    const ux = dx / len;
-    const uy = dy / len;
-    const hl = 6.0;
-    const px = -uy * hl * 0.5;
-    const py = ux * hl * 0.5;
-    const bx = x1 - ux * hl;
-    const by = y1 - uy * hl;
-    c.cairo_move_to(cr, x1, y1);
-    c.cairo_line_to(cr, bx + px, by + py);
-    c.cairo_move_to(cr, x1, y1);
-    c.cairo_line_to(cr, bx - px, by - py);
-    _ = c.cairo_stroke(cr);
-}
+fn drawIcon(cr: ?*c.cairo_t, kind: BtnKind, bx: f64, by: f64, s: f64, rgb: svg.Rgb) void {
+    if (iconSvg(kind)) |data| {
+        // Center a consistent ICON-sized box in the button. Mosaic's viewBox
+        // is nearly full-bleed, so shrink it slightly to match the line icons
+        // whose strokes sit inset from the viewBox edges.
+        const factor: f64 = if (kind == .tool_mosaic) 0.85 else 1.0;
+        const sk = ICON * factor;
+        svg.render(cr, data, bx + (s - sk) / 2.0, by + (s - sk) / 2.0, sk, rgb);
+        return;
+    }
 
-fn iconArcArrow(cr: ?*c.cairo_t, cx: f64, cy: f64, r: f64, a0: f64, a1: f64) void {
-    c.cairo_arc(cr, cx, cy, r, a0, a1);
-    _ = c.cairo_stroke(cr);
-    const tx = cx + r * @cos(a1);
-    const ty = cy + r * @sin(a1);
-    const ux = -@sin(a1);
-    const uy = @cos(a1);
-    const hl = 5.0;
-    const px = -uy * hl * 0.5;
-    const py = ux * hl * 0.5;
-    const bx = tx - ux * hl;
-    const by = ty - uy * hl;
-    c.cairo_move_to(cr, tx, ty);
-    c.cairo_line_to(cr, bx + px, by + py);
-    c.cairo_move_to(cr, tx, ty);
-    c.cairo_line_to(cr, bx - px, by - py);
-    _ = c.cairo_stroke(cr);
-}
-
-fn drawIcon(cr: ?*c.cairo_t, kind: BtnKind, bx: f64, by: f64, s: f64, white: bool) void {
-    setIconColor(cr, white);
-    c.cairo_set_line_width(cr, 1.8);
-    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
-    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    // Only .exit / .strip_cancel have no SVG and fall back to a drawn X.
     const cx = bx + s / 2.0;
     const cy = by + s / 2.0;
-
-    switch (kind) {
-        .tool_pencil => {
-            c.cairo_move_to(cr, cx - 6, cy + 6);
-            c.cairo_line_to(cr, cx + 3, cy - 3);
-            _ = c.cairo_stroke(cr);
-            c.cairo_move_to(cr, cx + 3, cy - 3);
-            c.cairo_line_to(cr, cx + 8, cy - 8);
-            c.cairo_line_to(cr, cx + 3, cy - 8);
-            c.cairo_close_path(cr);
-            _ = c.cairo_fill(cr);
-        },
-        .tool_rect => {
-            c.cairo_rectangle(cr, cx - 6.5, cy - 6.5, 13, 13);
-            _ = c.cairo_stroke(cr);
-        },
-        .tool_ellipse => {
-            c.cairo_arc(cr, cx, cy, 7.0, 0.0, 2.0 * std.math.pi);
-            _ = c.cairo_stroke(cr);
-        },
-        .tool_line => {
-            c.cairo_move_to(cr, cx - 6.5, cy + 6.5);
-            c.cairo_line_to(cr, cx + 6.5, cy - 6.5);
-            _ = c.cairo_stroke(cr);
-        },
-        .tool_arrow => iconArrow(cr, cx - 6.5, cy + 5, cx + 6.5, cy - 5),
-        .tool_mosaic => {
-            const d = 5.0;
-            c.cairo_rectangle(cr, cx - 6, cy - 6, d, d);
-            _ = c.cairo_fill(cr);
-            c.cairo_rectangle(cr, cx + 1, cy - 6, d, d);
-            _ = c.cairo_fill(cr);
-            c.cairo_rectangle(cr, cx - 6, cy + 1, d, d);
-            _ = c.cairo_fill(cr);
-            c.cairo_rectangle(cr, cx + 1, cy + 1, d, d);
-            _ = c.cairo_fill(cr);
-        },
-        .tool_text => {
-            c.cairo_move_to(cr, cx - 5, cy - 5);
-            c.cairo_line_to(cr, cx + 5, cy - 5);
-            c.cairo_move_to(cr, cx, cy - 5);
-            c.cairo_line_to(cr, cx, cy + 6);
-            _ = c.cairo_stroke(cr);
-        },
-        .undo => iconArcArrow(cr, cx, cy, 6.0, 0.8, 5.7),
-        .exit, .strip_cancel => {
-            c.cairo_move_to(cr, cx - 6, cy - 6);
-            c.cairo_line_to(cr, cx + 6, cy + 6);
-            c.cairo_move_to(cr, cx - 6, cy + 6);
-            c.cairo_line_to(cr, cx + 6, cy - 6);
-            _ = c.cairo_stroke(cr);
-        },
-        .save, .strip_save => {
-            c.cairo_rectangle(cr, cx - 7, cy - 7, 14, 14);
-            _ = c.cairo_stroke(cr);
-            c.cairo_rectangle(cr, cx - 7, cy - 7, 14, 4);
-            _ = c.cairo_fill(cr);
-            c.cairo_rectangle(cr, cx - 1.5, cy + 1, 5.5, 5.5);
-            _ = c.cairo_fill(cr);
-        },
-        .copy => {
-            c.cairo_rectangle(cr, cx - 2, cy - 6, 10, 10);
-            _ = c.cairo_stroke(cr);
-            c.cairo_rectangle(cr, cx - 6, cy - 2, 10, 10);
-            _ = c.cairo_stroke(cr);
-        },
-        .scroll => {
-            c.cairo_set_line_width(cr, 1.6);
-            c.cairo_rectangle(cr, cx - 5.5, cy - 7.5, 11, 13);
-            _ = c.cairo_stroke(cr);
-            c.cairo_move_to(cr, cx, cy + 0.5);
-            c.cairo_line_to(cr, cx, cy + 4.5);
-            _ = c.cairo_stroke(cr);
-            c.cairo_move_to(cr, cx - 2.5, cy + 1.5);
-            c.cairo_line_to(cr, cx, cy + 4.5);
-            c.cairo_line_to(cr, cx + 2.5, cy + 1.5);
-            _ = c.cairo_stroke(cr);
-        },
-        .strip_add => {
-            c.cairo_move_to(cr, cx - 5, cy);
-            c.cairo_line_to(cr, cx + 5, cy);
-            c.cairo_move_to(cr, cx, cy - 5);
-            c.cairo_line_to(cr, cx, cy + 5);
-            _ = c.cairo_stroke(cr);
-        },
-    }
+    c.cairo_set_source_rgba(cr, rgb.r, rgb.g, rgb.b, 1.0);
+    c.cairo_set_line_width(cr, 2.0);
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    c.cairo_move_to(cr, cx - 7, cy - 7);
+    c.cairo_line_to(cr, cx + 7, cy + 7);
+    c.cairo_move_to(cr, cx - 7, cy + 7);
+    c.cairo_line_to(cr, cx + 7, cy - 7);
+    _ = c.cairo_stroke(cr);
 }
 
 // ---- Callbacks ----
@@ -984,10 +977,12 @@ fn layerConfigure(data: ?*anyopaque, ls: ?*c.struct_zwlr_layer_surface_v1, seria
 fn layerClosed(data: ?*anyopaque, _: ?*c.struct_zwlr_layer_surface_v1) callconv(.c) void { @as(*SelectionOverlay, @ptrCast(@alignCast(data))).should_close = true; }
 const layerListener = c.zwlr_layer_surface_v1_listener{ .configure = layerConfigure, .closed = layerClosed };
 
-fn pointerEnter(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
+fn pointerEnter(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, _: ?*c.wl_surface, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
     const self: *SelectionOverlay = @ptrCast(@alignCast(data));
+    self.pointer_serial = serial;
     self.pointer_x = @as(f64, @floatFromInt(sx)) / 256.0;
     self.pointer_y = @as(f64, @floatFromInt(sy)) / 256.0;
+    self.applyCursor();
 }
 fn pointerLeave(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface) callconv(.c) void {}
 fn pointerMotion(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
@@ -1031,7 +1026,10 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
             }
         },
         .Selecting => {
-            if (!pressed) self.state = .Annotating;
+            if (!pressed) {
+                self.state = .Annotating;
+                self.applyCursor();
+            }
         },
         .Annotating => {
             if (pressed) {
@@ -1136,7 +1134,7 @@ fn keyboardKey(data: ?*anyopaque, _: ?*c.wl_keyboard, _: u32, _: u32, key: u32, 
             if (key == 1) {
                 self.discardDraft();
                 self.cancelTextEditing();
-                self.state = .Idle;
+                self.exitProgram();
             } else if (key == 28) {
                 self.discardDraft();
                 self.pending_action = .Save;
