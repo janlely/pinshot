@@ -111,18 +111,20 @@ pub fn writePng(allocator: std.mem.Allocator, writer: anytype, img: types.ImageB
             for (0..img.width) |x| {
                 const si = x * 4;
                 const di = dst_start + 1 + x * 4;
-                raw[di + 0] = src_row[si + 0];
+                // ImageBuffer is Wayland BGRA byte order (B,G,R[,A]); PNG stores
+                // R,G,B, so swap the red and blue bytes.
+                raw[di + 0] = src_row[si + 2];
                 raw[di + 1] = src_row[si + 1];
-                raw[di + 2] = src_row[si + 2];
+                raw[di + 2] = src_row[si + 0];
                 raw[di + 3] = src_row[si + 3];
             }
         } else {
             for (0..img.width) |x| {
                 const si = x * 4;
                 const di = dst_start + 1 + x * 3;
-                raw[di + 0] = src_row[si + 0];
+                raw[di + 0] = src_row[si + 2];
                 raw[di + 1] = src_row[si + 1];
-                raw[di + 2] = src_row[si + 2];
+                raw[di + 2] = src_row[si + 0];
             }
         }
     }
@@ -159,6 +161,16 @@ pub fn loadPng(allocator: std.mem.Allocator, filepath: []const u8) !types.ImageB
     if (c.png_image_finish_read(&image, null, @ptrCast(data.ptr), 0, null) == 0) {
         std.debug.print("PNG decode failed: w={d} h={d} fmt={d} err={d} msg={s}\n", .{ image.width, image.height, image.format, image.warning_or_error, image.message[0..] });
         return error.PngDecodeFailed;
+    }
+
+    // libpng PNG_FORMAT_RGBA decodes to R,G,B,A in memory; convert to the
+    // BGRA (B,G,R) byte order used everywhere else in the codebase.
+    const npx = image.width * image.height;
+    for (0..npx) |p| {
+        const i = p * 4;
+        const tmp = data[i];
+        data[i] = data[i + 2];
+        data[i + 2] = tmp;
     }
 
     return types.ImageBuffer{

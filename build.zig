@@ -59,6 +59,7 @@ pub fn build(b: *std.Build) void {
         "proto/generated/ext-image-copy-capture-v1-client.c",
         "proto/generated/wlr-layer-shell-unstable-v1-client.c",
         "proto/generated/wlr-screencopy-unstable-v1-client.c",
+        "proto/generated/text-input-unstable-v3-client.c",
     };
     for (proto_sources) |src_path| {
         root_module.addCSourceFile(.{ .file = b.path(src_path), .flags = &.{"-std=c11"} });

@@ -47,15 +47,32 @@ const ANNOTATE_KINDS = [_]BtnKind{
 };
 const STRIP_KINDS = [_]BtnKind{ .strip_save, .strip_copy, .strip_add, .strip_cancel };
 
-const SubHit = union(enum) { size, alpha, color: usize };
+const SubHit = union(enum) { size, alpha, color: usize, mode: usize };
 const Slider = enum { size, alpha };
 
 const SubLayout = struct {
     size_track: BtnRect,
     alpha_track: BtnRect,
     swatches: [6]BtnRect,
+    mode_btns: [3]BtnRect,
     area: BtnRect,
 };
+
+const MOSAIC_MODE_LABELS = [_][]const u8{ "Block", "Blur", "Solid" };
+
+fn mosaicModeAt(i: usize) annotate.MosaicMode {
+    return switch (i) {
+        0 => .block_mean,
+        1 => .blur,
+        else => .solid,
+    };
+}
+
+/// Opt-in diagnostic logging for the IME (zwp_text_input_v3) event flow.
+fn imeLog() bool {
+    const e = std.c.getenv("PINSHOT_DEBUG_IME") orelse return false;
+    return std.mem.span(e).len != 0;
+}
 
 const SWATCH_COLORS = [_]annotate.Color{
     .{ .r = 231, .g = 76, .b = 60 }, // red
@@ -233,13 +250,21 @@ pub const SelectionOverlay = struct {
     // ---- Annotation state ----
     annotations: std.ArrayList(annotate.Annotation),
     draft: ?annotate.Draft,
+    base_img: ?types.ImageBuffer,
+    base_x: i32,
+    base_y: i32,
     active_tool: ?annotate.Kind,
     tool_color: annotate.Color,
     tool_width: f64,
     tool_alpha: f64,
+    mosaic_mode: annotate.MosaicMode,
     editing_text: bool,
     text_anchor: types.Point,
     text_buf: std.ArrayList(u8),
+    text_input: ?*c.struct_zwp_text_input_v3,
+    ime_focused: bool,
+    ime_active: bool,
+    preedit: std.ArrayList(u8),
     sub_layout: SubLayout,
     dragging_slider: ?Slider,
     scroll_locked: bool,
@@ -269,13 +294,21 @@ pub const SelectionOverlay = struct {
             .last_dump_ms = 0,
             .annotations = std.ArrayList(annotate.Annotation).empty,
             .draft = null,
+            .base_img = null,
+            .base_x = 0,
+            .base_y = 0,
             .active_tool = null,
             .tool_color = .{ .r = 231, .g = 76, .b = 60 },
             .tool_width = 4.0,
             .tool_alpha = 1.0,
+            .mosaic_mode = .block_mean,
             .editing_text = false,
             .text_anchor = .{ .x = 0, .y = 0 },
             .text_buf = std.ArrayList(u8).empty,
+            .text_input = null,
+            .ime_focused = false,
+            .ime_active = false,
+            .preedit = std.ArrayList(u8).empty,
             .sub_layout = std.mem.zeroes(SubLayout),
             .dragging_slider = null,
             .scroll_locked = false,
@@ -289,8 +322,11 @@ pub const SelectionOverlay = struct {
 
     pub fn deinit(self: *SelectionOverlay) void {
         self.disposeAccumulated();
+        self.freeBase();
         self.discardDraft();
         self.text_buf.deinit(self.allocator);
+        self.preedit.deinit(self.allocator);
+        if (self.text_input) |ti| c.zwp_text_input_v3_destroy(ti);
         if (self.frame_dump_dir) |d| self.allocator.free(d);
         for (self.annotations.items) |*ann| ann.deinit(self.allocator);
         self.annotations.deinit(self.allocator);
@@ -312,6 +348,7 @@ pub const SelectionOverlay = struct {
         try self.setupPointer();
         try self.setupKeyboard();
         try self.conn.roundtrip();
+        self.setupTextInput();
         try self.allocBuffers();
         self.setupCursorTheme();
         self.setupFrameDump();
@@ -373,6 +410,77 @@ pub const SelectionOverlay = struct {
         if (self.conn.seat == null) return;
         self.keyboard = c.wl_seat_get_keyboard(self.conn.seat);
         _ = c.wl_keyboard_add_listener(self.keyboard, &keyboardListener, self);
+    }
+
+    fn setupTextInput(self: *SelectionOverlay) void {
+        const mgr = self.conn.text_input_manager orelse return;
+        const seat = self.conn.seat orelse return;
+        const ti = c.zwp_text_input_manager_v3_get_text_input(mgr, seat);
+        if (ti == null) return;
+        self.text_input = ti;
+        _ = c.zwp_text_input_v3_add_listener(ti, &textInputListener, self);
+    }
+
+    fn enableIme(self: *SelectionOverlay) void {
+        const ti = self.text_input orelse return;
+        if (!self.ime_focused) return;
+        // enable() resets content_type/cursor_rectangle/surrounding_text, so all
+        // state requests MUST follow enable and be applied by the next commit.
+        c.zwp_text_input_v3_enable(ti);
+        c.zwp_text_input_v3_set_content_type(ti, 0, 0); // hint none, purpose normal
+        const font_h: i32 = @intFromFloat(@max(12.0, self.tool_width * 2.0));
+        c.zwp_text_input_v3_set_cursor_rectangle(ti, self.text_anchor.x, self.text_anchor.y - font_h, 1, font_h);
+        self.sendSurrounding();
+        self.ime_active = true;
+        self.dirty = true;
+    }
+
+    /// Tell the compositor/IME the committed text around the cursor (UTF-8, no
+    /// selection, cursor at the end). This lets the input method issue
+    /// delete_surrounding_text for Backspace, and re-sync after edits.
+    fn sendSurrounding(self: *SelectionOverlay) void {
+        const ti = self.text_input orelse return;
+        const buf = self.allocator.allocSentinel(u8, self.text_buf.items.len, 0) catch return;
+        defer self.allocator.free(buf);
+        if (self.text_buf.items.len > 0) {
+            @memcpy(buf[0..self.text_buf.items.len], self.text_buf.items);
+        }
+        const n: i32 = @intCast(self.text_buf.items.len);
+        c.zwp_text_input_v3_set_surrounding_text(ti, @ptrCast(buf.ptr), n, n);
+        c.zwp_text_input_v3_commit(ti);
+    }
+
+    fn disableIme(self: *SelectionOverlay) void {
+        self.preedit.clearRetainingCapacity();
+        if (self.ime_active) {
+            self.ime_active = false;
+            if (self.text_input) |ti| {
+                c.zwp_text_input_v3_disable(ti);
+                c.zwp_text_input_v3_commit(ti);
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn popUtf8Back(self: *SelectionOverlay, before_bytes: u32) void {
+        var n: usize = @min(@as(usize, before_bytes), self.text_buf.items.len);
+        while (n > 0) : (n -= 1) {
+            _ = self.text_buf.pop();
+        }
+        // Trim any trailing UTF-8 continuation bytes so we don't split a char.
+        while (self.text_buf.items.len > 0 and (self.text_buf.items[self.text_buf.items.len - 1] & 0xC0) == 0x80) {
+            _ = self.text_buf.pop();
+        }
+    }
+
+    /// Remove exactly one trailing UTF-8 character (used for raw Backspace in
+    /// passthrough/English mode where fcitx forwards the key to us).
+    fn deleteLastChar(self: *SelectionOverlay) void {
+        const items = self.text_buf.items;
+        if (items.len == 0) return;
+        var end: usize = items.len - 1;
+        while (end > 0 and (items[end] & 0xC0) == 0x80) end -= 1; // skip continuations
+        while (self.text_buf.items.len > end) _ = self.text_buf.pop();
     }
 
     fn setupCursorTheme(self: *SelectionOverlay) void {
@@ -475,10 +583,20 @@ pub const SelectionOverlay = struct {
             const sh = @abs(self.sel_end_y - self.sel_start_y);
 
             if (sw > 0 and sh > 0) {
-                c.cairo_set_operator(cr, c.CAIRO_OPERATOR_CLEAR);
-                c.cairo_rectangle(cr, sx, sy, sw, sh);
-                c.cairo_fill(cr);
-                c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
+                if (self.base_img) |base| {
+                    const bs = c.cairo_image_surface_create_for_data(base.data.ptr, c.CAIRO_FORMAT_ARGB32, @intCast(base.width), @intCast(base.height), @intCast(base.stride));
+                    c.cairo_set_operator(cr, c.CAIRO_OPERATOR_SOURCE);
+                    c.cairo_set_source_surface(cr, bs, @floatFromInt(self.base_x), @floatFromInt(self.base_y));
+                    c.cairo_rectangle(cr, sx, sy, sw, sh);
+                    c.cairo_fill(cr);
+                    c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
+                    c.cairo_surface_destroy(bs);
+                } else {
+                    c.cairo_set_operator(cr, c.CAIRO_OPERATOR_CLEAR);
+                    c.cairo_rectangle(cr, sx, sy, sw, sh);
+                    c.cairo_fill(cr);
+                    c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
+                }
 
                 if (self.state == .ScrollingCapture) {
                     c.cairo_set_source_rgba(cr, 1.0, 0.55, 0.0, 0.95);
@@ -516,19 +634,75 @@ pub const SelectionOverlay = struct {
         c.cairo_clip(cr);
 
         for (self.annotations.items) |*ann| {
-            annotate.drawAnnotation(cr, ann.kind, ann.points, ann.color, ann.alpha, ann.width, ann.text);
+            if (ann.kind == .mosaic) continue; // baked into base_img
+            annotate.drawAnnotation(cr, ann.kind, ann.points, ann.color, ann.alpha, ann.width, ann.text, ann.mosaic_mode);
         }
         if (self.draft) |*d| {
-            annotate.drawAnnotation(cr, d.kind, d.points.items, d.color, d.alpha, d.width, null);
+            if (d.kind == .mosaic) {
+                self.drawMosaicDraftEffect(cr, d);
+            } else {
+                annotate.drawAnnotation(cr, d.kind, d.points.items, d.color, d.alpha, d.width, null, d.mosaic_mode);
+            }
         }
         if (self.editing_text) {
-            annotate.drawAnnotation(cr, .text, &[_]types.Point{self.text_anchor}, self.tool_color, self.tool_alpha, self.tool_width, self.text_buf.items);
+            annotate.drawAnnotation(cr, .text, &[_]types.Point{self.text_anchor}, self.tool_color, self.tool_alpha, self.tool_width, self.text_buf.items, .block_mean);
+            if (self.preedit.items.len > 0) {
+                const adv = annotate.textAdvance(cr, self.tool_width, self.text_buf.items);
+                const pa = types.Point{ .x = self.text_anchor.x + @as(i32, @intFromFloat(adv)), .y = self.text_anchor.y };
+                annotate.drawAnnotation(cr, .text, &[_]types.Point{pa}, self.tool_color, self.tool_alpha * 0.6, self.tool_width, self.preedit.items, .block_mean);
+            }
             if (self.cursor_visible) {
                 annotate.drawTextCursor(cr, self.text_anchor, self.tool_width, self.text_buf.items, self.tool_color, self.tool_alpha);
             }
         }
 
         c.cairo_restore(cr);
+    }
+
+    /// Live preview of the in-progress mosaic: shown while dragging so block/blur
+    /// are visible immediately rather than only after commit.
+    fn drawMosaicDraftEffect(self: *SelectionOverlay, cr: ?*c.cairo_t, d: *annotate.Draft) void {
+        if (d.points.items.len < 2) return;
+        const p0 = d.points.items[0];
+        const p1 = d.points.items[1];
+        const x0 = @min(p0.x, p1.x);
+        const y0 = @min(p0.y, p1.y);
+        const x1 = @max(p0.x, p1.x);
+        const y1 = @max(p0.y, p1.y);
+        if (x1 <= x0 or y1 <= y0) return;
+
+        if (d.mosaic_mode == .solid) {
+            c.cairo_set_source_rgba(cr, 0, 0, 0, 1);
+            c.cairo_rectangle(cr, @floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0));
+            _ = c.cairo_fill(cr);
+            return;
+        }
+
+        const base = self.base_img orelse return;
+        const bwi = @as(i32, @intCast(base.width));
+        const bhi = @as(i32, @intCast(base.height));
+        const cx0 = @max(x0, self.base_x);
+        const cy0 = @max(y0, self.base_y);
+        const cx1 = @min(x1, self.base_x + bwi);
+        const cy1 = @min(y1, self.base_y + bhi);
+        if (cx1 <= cx0 or cy1 <= cy0) return;
+
+        const bx = cx0 - self.base_x;
+        const by = cy0 - self.base_y;
+        const bw = cx1 - cx0;
+        const bh = cy1 - cy0;
+
+        var crop = base.crop(self.allocator, @intCast(bx), @intCast(by), @intCast(bw), @intCast(bh)) catch return;
+        defer crop.deinit(self.allocator);
+
+        // The crop's top-left is (cx0, cy0) in screen space.
+        annotate.applyMosaicRegion(&crop, p0, p1, cx0, cy0, d.width, d.mosaic_mode, self.allocator);
+
+        const cs = c.cairo_image_surface_create_for_data(crop.data.ptr, c.CAIRO_FORMAT_ARGB32, @intCast(crop.width), @intCast(crop.height), @intCast(crop.stride));
+        defer _ = c.cairo_surface_destroy(cs);
+        c.cairo_set_source_surface(cr, cs, @floatFromInt(cx0), @floatFromInt(cy0));
+        c.cairo_rectangle(cr, @floatFromInt(cx0), @floatFromInt(cy0), @floatFromInt(bw), @floatFromInt(bh));
+        _ = c.cairo_fill(cr);
     }
 
     fn centeredToolbarX(self: *SelectionOverlay, sx: f64, sw: f64, total_w: f64) f64 {
@@ -574,28 +748,48 @@ pub const SelectionOverlay = struct {
         }
     }
 
-    fn computeSubLayout(tb_x: f64, sub_y: f64) SubLayout {
+    fn computeSubLayout(tb_x: f64, sub_y: f64, mosaic: bool) SubLayout {
         const track_w = 72.0;
         const track_h = 20.0;
         const swatch = 22.0;
         const swatch_gap = 6.0;
         const track_y = sub_y + (SUB_H - track_h) / 2.0;
+        const mbtn_w = 52.0;
+        const mbtn_h = 22.0;
+        const mbtn_gap = 6.0;
+        const mbtn_y = sub_y + (SUB_H - mbtn_h) / 2.0;
+
+        var mode_btns: [3]BtnRect = std.mem.zeroes([3]BtnRect);
+        var size_track: BtnRect = std.mem.zeroes(BtnRect);
+        var alpha_track: BtnRect = std.mem.zeroes(BtnRect);
+        var swatches: [6]BtnRect = std.mem.zeroes([6]BtnRect);
+
         var cx = tb_x + 10.0;
-        const size_track = BtnRect{ .x = cx, .y = track_y, .w = track_w, .h = track_h };
-        cx += track_w + 20.0;
-        const alpha_track = BtnRect{ .x = cx, .y = track_y, .w = track_w, .h = track_h };
-        cx += track_w + 20.0;
-        var swatches: [6]BtnRect = undefined;
-        for (0..6) |i| {
-            swatches[i] = .{ .x = cx + @as(f64, @floatFromInt(i)) * (swatch + swatch_gap), .y = sub_y + (SUB_H - swatch) / 2.0, .w = swatch, .h = swatch };
+        if (mosaic) {
+            for (0..3) |i| {
+                mode_btns[i] = .{ .x = cx + @as(f64, @floatFromInt(i)) * (mbtn_w + mbtn_gap), .y = mbtn_y, .w = mbtn_w, .h = mbtn_h };
+            }
+            cx += 3.0 * (mbtn_w + mbtn_gap) + 16.0;
         }
-        const swatches_end = swatches[5].x + swatch;
-        const area = BtnRect{ .x = tb_x, .y = sub_y, .w = (swatches_end - tb_x) + 10.0, .h = SUB_H };
-        return .{ .size_track = size_track, .alpha_track = alpha_track, .swatches = swatches, .area = area };
+        size_track = .{ .x = cx, .y = track_y, .w = track_w, .h = track_h };
+        cx += track_w + 20.0;
+        if (!mosaic) {
+            alpha_track = .{ .x = cx, .y = track_y, .w = track_w, .h = track_h };
+            cx += track_w + 20.0;
+        }
+        if (!mosaic) {
+            for (0..6) |i| {
+                swatches[i] = .{ .x = cx + @as(f64, @floatFromInt(i)) * (swatch + swatch_gap), .y = sub_y + (SUB_H - swatch) / 2.0, .w = swatch, .h = swatch };
+            }
+        }
+        const right = if (mosaic) (size_track.x + size_track.w) else (swatches[5].x + swatch);
+        const area = BtnRect{ .x = tb_x, .y = sub_y, .w = (right - tb_x) + 10.0, .h = SUB_H };
+        return .{ .size_track = size_track, .alpha_track = alpha_track, .swatches = swatches, .mode_btns = mode_btns, .area = area };
     }
 
     fn renderSubToolbar(self: *SelectionOverlay, cr: ?*c.cairo_t, tb_x: f64, sub_y: f64, _: f64) void {
-        const lay = computeSubLayout(tb_x, sub_y);
+        const mosaic = self.active_tool == .mosaic;
+        const lay = computeSubLayout(tb_x, sub_y, mosaic);
         self.sub_layout = lay;
 
         // White background matching the main toolbar.
@@ -603,26 +797,59 @@ pub const SelectionOverlay = struct {
         c.cairo_rectangle(cr, lay.area.x, lay.area.y, lay.area.w, lay.area.h);
         _ = c.cairo_fill(cr);
 
-        // Size slider (1..28 px).
-        renderSlider(cr, lay.size_track, self.tool_width, 1.0, 28.0);
-        // Opacity slider (10%..100%).
-        renderSlider(cr, lay.alpha_track, self.tool_alpha, 0.1, 1.0);
-
-        for (SWATCH_COLORS, 0..) |col, i| {
-            const sw = lay.swatches[i];
-            const cxc = sw.x + sw.w / 2.0;
-            const cyc = sw.y + sw.h / 2.0;
-            const r = (sw.w - 2.0) / 2.0;
-            c.cairo_set_source_rgba(cr, fcolor(col.r), fcolor(col.g), fcolor(col.b), 1);
-            c.cairo_arc(cr, cxc, cyc, r, 0.0, 2.0 * std.math.pi);
-            _ = c.cairo_fill(cr);
-            if (colorEq(col, self.tool_color)) {
-                c.cairo_set_source_rgba(cr, 0, 0, 0, 1);
-                c.cairo_set_line_width(cr, 1.6);
-                c.cairo_arc(cr, cxc, cyc, r, 0.0, 2.0 * std.math.pi);
-                _ = c.cairo_stroke(cr);
+        if (mosaic) {
+            // Three blur/fill algorithm choices.
+            for (MOSAIC_MODE_LABELS, 0..) |label, i| {
+                renderModeButton(cr, lay.mode_btns[i], label, self.mosaic_mode == mosaicModeAt(i));
             }
         }
+
+        // Size slider (1..28 px): block size for mean-fill, radius for blur.
+        renderSlider(cr, lay.size_track, self.tool_width, 1.0, 28.0);
+        if (!mosaic) {
+            // Opacity slider (10%..100%).
+            renderSlider(cr, lay.alpha_track, self.tool_alpha, 0.1, 1.0);
+        }
+
+        if (!mosaic) {
+            for (SWATCH_COLORS, 0..) |col, i| {
+                const sw = lay.swatches[i];
+                const cxc = sw.x + sw.w / 2.0;
+                const cyc = sw.y + sw.h / 2.0;
+                const r = (sw.w - 2.0) / 2.0;
+                c.cairo_set_source_rgba(cr, fcolor(col.r), fcolor(col.g), fcolor(col.b), 1);
+                c.cairo_arc(cr, cxc, cyc, r, 0.0, 2.0 * std.math.pi);
+                _ = c.cairo_fill(cr);
+                if (colorEq(col, self.tool_color)) {
+                    c.cairo_set_source_rgba(cr, 0, 0, 0, 1);
+                    c.cairo_set_line_width(cr, 1.6);
+                    c.cairo_arc(cr, cxc, cyc, r, 0.0, 2.0 * std.math.pi);
+                    _ = c.cairo_stroke(cr);
+                }
+            }
+        }
+    }
+
+    fn renderModeButton(cr: ?*c.cairo_t, r: BtnRect, label: []const u8, active: bool) void {
+        const bg: f64 = if (active) 0.08 else 0.96;
+        const ink: f64 = if (active) 1.0 else 0.0;
+        c.cairo_set_source_rgba(cr, bg, bg, bg, 1);
+        c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+        _ = c.cairo_fill(cr);
+        c.cairo_set_source_rgba(cr, 0.2, 0.2, 0.2, 1);
+        c.cairo_set_line_width(cr, 1.0);
+        c.cairo_rectangle(cr, r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
+        _ = c.cairo_stroke(cr);
+
+        c.cairo_select_font_face(cr, "Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_NORMAL);
+        c.cairo_set_font_size(cr, 12.0);
+        var te: c.cairo_text_extents_t = undefined;
+        _ = c.cairo_text_extents(cr, @ptrCast(label.ptr), &te);
+        const tx = r.x + (r.w - te.width) / 2.0 - te.x_bearing;
+        const ty = r.y + (r.h - te.height) / 2.0 - te.y_bearing;
+        c.cairo_set_source_rgba(cr, ink, ink, ink, 1);
+        c.cairo_move_to(cr, tx, ty);
+        _ = c.cairo_show_text(cr, @ptrCast(label.ptr));
     }
 
     fn renderSlider(cr: ?*c.cairo_t, track: BtnRect, value: f64, vmin: f64, vmax: f64) void {
@@ -703,8 +930,13 @@ pub const SelectionOverlay = struct {
 
     fn hitSubToolbar(self: *SelectionOverlay, px: f64, py: f64) ?SubHit {
         const lay = self.sub_layout;
+        if (self.active_tool == .mosaic) {
+            for (lay.mode_btns, 0..) |b, i| {
+                if (inside(b, px, py)) return .{ .mode = i };
+            }
+        }
         if (inside(lay.size_track, px, py)) return .size;
-        if (inside(lay.alpha_track, px, py)) return .alpha;
+        if (self.active_tool != .mosaic and inside(lay.alpha_track, px, py)) return .alpha;
         for (lay.swatches, 0..) |sw, i| {
             if (inside(sw, px, py)) return .{ .color = i };
         }
@@ -778,10 +1010,11 @@ pub const SelectionOverlay = struct {
             self.text_anchor = .{ .x = @intFromFloat(px), .y = @intFromFloat(py) };
             self.editing_text = true;
             self.text_buf.clearRetainingCapacity();
+            self.enableIme();
             return;
         }
         const p = types.Point{ .x = @intFromFloat(px), .y = @intFromFloat(py) };
-        self.draft = annotate.Draft.init(tool, p, self.tool_color, self.tool_alpha, self.tool_width, self.allocator) catch return;
+        self.draft = annotate.Draft.init(tool, p, self.tool_color, self.tool_alpha, self.tool_width, self.mosaic_mode, self.allocator) catch return;
     }
 
     fn updateDraft(self: *SelectionOverlay, sx: f64, sy: f64) void {
@@ -809,13 +1042,19 @@ pub const SelectionOverlay = struct {
                 self.draft = null;
                 return;
             };
-            const ann = annotate.Annotation{ .kind = d.kind, .points = pts, .color = d.color, .alpha = d.alpha, .width = d.width, .text = null };
+            const ann = annotate.Annotation{ .kind = d.kind, .points = pts, .color = d.color, .alpha = d.alpha, .width = d.width, .text = null, .mosaic_mode = d.mosaic_mode };
             self.annotations.append(self.allocator, ann) catch {
                 self.allocator.free(pts);
                 d.deinit(self.allocator);
                 self.draft = null;
                 return;
             };
+            // Bake a mosaic into the live base image so its effect is visible now.
+            if (ann.kind == .mosaic) {
+                if (self.base_img) |*base| {
+                    annotate.applyMosaicRegion(base, ann.points[0], ann.points[1], self.base_x, self.base_y, ann.width, ann.mosaic_mode, self.allocator);
+                }
+            }
             d.deinit(self.allocator);
             self.draft = null;
             self.dirty = true;
@@ -838,11 +1077,13 @@ pub const SelectionOverlay = struct {
     }
 
     fn cancelTextEditing(self: *SelectionOverlay) void {
+        self.disableIme();
         self.editing_text = false;
         self.text_buf.clearRetainingCapacity();
     }
 
     fn commitText(self: *SelectionOverlay) void {
+        self.disableIme();
         if (self.text_buf.items.len == 0) {
             self.editing_text = false;
             return;
@@ -881,6 +1122,7 @@ pub const SelectionOverlay = struct {
 
     fn restartSelection(self: *SelectionOverlay) void {
         if (self.editing_text) self.commitText();
+        self.freeBase();
         self.state = .Selecting;
         self.sel_start_x = self.pointer_x;
         self.sel_start_y = self.pointer_y;
@@ -924,6 +1166,7 @@ pub const SelectionOverlay = struct {
             .scroll => {
                 self.discardDraft();
                 self.cancelTextEditing();
+                self.freeBase();
                 self.state = .ScrollingCapture;
                 self.pending_capture = true;
                 self.setStripInputRegion();
@@ -951,6 +1194,38 @@ pub const SelectionOverlay = struct {
         self.last_confident = false;
         self.frame_count = 0;
         self.first_capture_done = false;
+    }
+
+    fn freeBase(self: *SelectionOverlay) void {
+        if (self.base_img) |*img| {
+            img.deinit(self.allocator);
+            self.base_img = null;
+        }
+    }
+
+    /// Capture the chosen region once, so the annotation phase can show the real
+    /// pixels and bake mosaic effects into them live (before save/copy).
+    fn captureBase(self: *SelectionOverlay) void {
+        self.freeBase();
+        const sel = self.getSelection() orelse return;
+        var img = capture_mod.captureRegion(self.allocator, self.conn, sel) catch return;
+        setAlphaOpaque(&img);
+        self.base_img = img;
+        self.base_x = sel.x;
+        self.base_y = sel.y;
+    }
+
+    fn setAlphaOpaque(img: *types.ImageBuffer) void {
+        const w: usize = @intCast(img.width);
+        const h: usize = @intCast(img.height);
+        var y: usize = 0;
+        while (y < h) : (y += 1) {
+            const row = img.row(@intCast(y));
+            var x: usize = 0;
+            while (x < w) : (x += 1) {
+                row[x * 4 + 3] = 0xFF;
+            }
+        }
     }
 
     // ---- Frame-capture debug (opt-in via PINSHOT_DEBUG_FRAMES) ----
@@ -1228,6 +1503,7 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
             if (!pressed) {
                 self.state = .Annotating;
                 self.applyCursor();
+                self.captureBase();
             }
         },
         .Annotating => {
@@ -1247,6 +1523,10 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
                             },
                             .color => |i| {
                                 self.tool_color = SWATCH_COLORS[i];
+                                self.dirty = true;
+                            },
+                            .mode => |i| {
+                                self.mosaic_mode = mosaicModeAt(i);
                                 self.dirty = true;
                             },
                         }
@@ -1310,12 +1590,18 @@ fn keyboardKey(data: ?*anyopaque, _: ?*c.wl_keyboard, _: u32, _: u32, key: u32, 
 
     // Text annotation captures keys first.
     if (self.editing_text) {
+        if (imeLog()) std.debug.print("[kbd] key={d} preedit_len={d} ime_active={d}\n", .{ key, self.preedit.items.len, @intFromBool(self.ime_active) });
         if (key == 1) {
             self.cancelTextEditing();
         } else if (key == 28) {
-            self.commitText();
+            // Enter commits the annotation; if an IME is still composing, fcitx
+            // consumes that Enter first and the preedit clears before re-Enter.
+            if (self.preedit.items.len == 0) self.commitText();
         } else if (key == 14) {
-            if (self.text_buf.items.len > 0) _ = self.text_buf.pop();
+            // Backspace deletes the last committed character. In passthrough
+            // (English/direct) mode fcitx forwards the key to us, so handle it
+            // here rather than relying solely on delete_surrounding_text.
+            if (self.preedit.items.len == 0) self.deleteLastChar();
         } else if (mapKeyToChar(key)) |ch| {
             self.text_buf.append(self.allocator, ch) catch {};
         }
@@ -1354,3 +1640,57 @@ fn keyboardKey(data: ?*anyopaque, _: ?*c.wl_keyboard, _: u32, _: u32, key: u32, 
 fn keyboardModifiers(_: ?*anyopaque, _: ?*c.wl_keyboard, _: u32, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
 fn keyboardRepeatInfo(_: ?*anyopaque, _: ?*c.wl_keyboard, _: i32, _: i32) callconv(.c) void {}
 const keyboardListener = c.wl_keyboard_listener{ .keymap = keyboardKeymap, .enter = keyboardEnter, .leave = keyboardLeave, .key = keyboardKey, .modifiers = keyboardModifiers, .repeat_info = keyboardRepeatInfo };
+
+// ---- zwp_text_input_v3 (IME / fcitx) ----
+fn textInputEnter(data: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, _: ?*c.wl_surface) callconv(.c) void {
+    const self: *SelectionOverlay = @ptrCast(@alignCast(data));
+    if (imeLog()) std.debug.print("[ime] enter\n", .{});
+    self.ime_focused = true;
+    if (self.editing_text) self.enableIme();
+}
+fn textInputLeave(data: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, _: ?*c.wl_surface) callconv(.c) void {
+    const self: *SelectionOverlay = @ptrCast(@alignCast(data));
+    if (imeLog()) std.debug.print("[ime] leave\n", .{});
+    self.ime_focused = false;
+    self.ime_active = false;
+    self.preedit.clearRetainingCapacity();
+    self.dirty = true;
+}
+fn textInputPreedit(data: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, text: [*c]const u8, _: i32, _: i32) callconv(.c) void {
+    const self: *SelectionOverlay = @ptrCast(@alignCast(data));
+    if (imeLog()) std.debug.print("[ime] preedit '{s}'\n", .{std.mem.span(text)});
+    self.preedit.clearRetainingCapacity();
+    self.preedit.appendSlice(self.allocator, std.mem.span(text)) catch {};
+    self.dirty = true;
+}
+fn textInputCommit(data: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, text: [*c]const u8) callconv(.c) void {
+    const self: *SelectionOverlay = @ptrCast(@alignCast(data));
+    if (imeLog()) std.debug.print("[ime] commit '{s}'\n", .{std.mem.span(text)});
+    self.preedit.clearRetainingCapacity();
+    self.text_buf.appendSlice(self.allocator, std.mem.span(text)) catch {};
+    self.sendSurrounding();
+    self.dirty = true;
+}
+fn textInputDelete(data: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, before: u32, after: u32) callconv(.c) void {
+    const self: *SelectionOverlay = @ptrCast(@alignCast(data));
+    if (imeLog()) std.debug.print("[ime] delete before={d} after={d}\n", .{ before, after });
+    self.popUtf8Back(before);
+    self.sendSurrounding();
+    self.dirty = true;
+}
+fn textInputDone(data: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, serial: u32) callconv(.c) void {
+    const self: *SelectionOverlay = @ptrCast(@alignCast(data));
+    if (imeLog()) std.debug.print("[ime] done serial={d}\n", .{serial});
+    self.dirty = true;
+}
+const textInputListener = c.zwp_text_input_v3_listener{
+    .enter = textInputEnter,
+    .leave = textInputLeave,
+    .preedit_string = textInputPreedit,
+    .commit_string = textInputCommit,
+    .delete_surrounding_text = textInputDelete,
+    .done = textInputDone,
+    .action = null,
+    .language = null,
+    .preedit_hint = null,
+};

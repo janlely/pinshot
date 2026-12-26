@@ -26,6 +26,7 @@
 #include "ext-image-copy-capture-v1-client.h"
 #include "wlr-layer-shell-unstable-v1-client.h"
 #include "wlr-screencopy-unstable-v1-client.h"
+#include "text-input-unstable-v3-client.h"
 
 // Cairo for drawing
 #include <cairo/cairo.h>

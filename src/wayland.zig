@@ -16,6 +16,8 @@ pub const zwlr_layer_shell_v1 = c.struct_zwlr_layer_shell_v1;
 pub const zwlr_layer_surface_v1 = c.struct_zwlr_layer_surface_v1;
 pub const zwlr_screencopy_manager_v1 = c.struct_zwlr_screencopy_manager_v1;
 pub const zwlr_screencopy_frame_v1 = c.struct_zwlr_screencopy_frame_v1;
+pub const zwp_text_input_manager_v3 = c.struct_zwp_text_input_manager_v3;
+pub const zwp_text_input_v3 = c.struct_zwp_text_input_v3;
 
 /// Wayland connection state shared across modules.
 pub const WaylandConnection = struct {
@@ -31,6 +33,7 @@ pub const WaylandConnection = struct {
     copy_capture_manager: ?*ext_image_copy_capture_manager_v1,
     layer_shell: ?*zwlr_layer_shell_v1,
     screencopy_manager: ?*zwlr_screencopy_manager_v1,
+    text_input_manager: ?*zwp_text_input_manager_v3,
 
     output_width: i32,
     output_height: i32,
@@ -52,6 +55,7 @@ pub const WaylandConnection = struct {
             .copy_capture_manager = null,
             .layer_shell = null,
             .screencopy_manager = null,
+            .text_input_manager = null,
             .output_width = 0,
             .output_height = 0,
             .output_scale = 1,
@@ -64,6 +68,7 @@ pub const WaylandConnection = struct {
         if (self.copy_capture_manager) |m| c.ext_image_copy_capture_manager_v1_destroy(m);
         if (self.layer_shell) |s| c.zwlr_layer_shell_v1_destroy(s);
         if (self.screencopy_manager) |m| c.zwlr_screencopy_manager_v1_destroy(m);
+        if (self.text_input_manager) |m| c.zwp_text_input_manager_v3_destroy(m);
         if (self.compositor) |co| c.wl_compositor_destroy(co);
         if (self.shm) |s| c.wl_shm_destroy(s);
         if (self.seat) |s| c.wl_seat_destroy(s);
@@ -123,6 +128,10 @@ fn registryHandler(
     } else if (std.mem.eql(u8, iface_str, "zwlr_screencopy_manager_v1")) {
         conn.screencopy_manager = @ptrCast(c.wl_registry_bind(
             registry, name, &c.zwlr_screencopy_manager_v1_interface, @min(version, 3),
+        ));
+    } else if (std.mem.eql(u8, iface_str, "zwp_text_input_manager_v3")) {
+        conn.text_input_manager = @ptrCast(c.wl_registry_bind(
+            registry, name, &c.zwp_text_input_manager_v3_interface, @min(version, 1),
         ));
     }
 }
