@@ -32,7 +32,7 @@ nix develop    # or run `direnv allow` (uses `use nix`)
 ## Build
 
 ```sh
-zig build      # builds ./zig-out/bin/pinshot
+zig build      # builds ./zig-out/bin/pinshot and ./zig-out/bin/pinshot-stitch
 zig build run  # build and launch the interactive UI
 zig build test # unit + integration tests
 ```
@@ -40,15 +40,13 @@ zig build test # unit + integration tests
 ## Usage
 
 ```sh
-pinshot                  # interactive: select → annotate → save / copy
-pinshot capture [opts]   # CLI: capture a region straight to a file
-pinshot overlay          # test: layer-shell overlay, prints selection coords
-pinshot snap [opts]      # full flow: overlay + capture + clipboard
-pinshot stitch <files>   # stitch multiple PNGs vertically
+pinshot                     # interactive: select → annotate → scroll-capture → save / copy
+pinshot --help              # show help
+pinshot-stitch a.png b.png  # stitch multiple PNGs vertically → stitched.png
 ```
 
-CLI options: `-o/--output <name>` (default `DP-1`), `-x/-y/-w/-h`,
-`-f/--file <path>`, `--min-overlap <ratio>` (default `0.3`).
+`pinshot-stitch` options: `-o/--output <path>` (default `stitched.png`),
+`--min-overlap <ratio>` (default `0.25`), `--max-overlap <ratio>` (default `0.98`).
 
 ### Interactive controls
 
@@ -69,10 +67,12 @@ CLI options: `-o/--output <name>` (default `DP-1`), `-x/-y/-w/-h`,
 
 ```
 src/
-├── main.zig          CLI entry point and GUI flow
+├── main.zig          GUI entry point and flow
 ├── overlay_ui.zig    layer-shell overlay, toolbar, sub-toolbar, input
 ├── capture.zig       wlr_screencopy capture + stride-aware cropping
-├── stitch.zig        grayscale/OTSU mask, MAE overlap search, vertical stitch
+├── stitch.zig        gradient/OTSU mask, coarse-to-fine overlap search, vertical stitch
+├── stitch_cli.zig    standalone `pinshot-stitch` CLI (per-segment report)
+├── stitch_cli_main.zig  `pinshot-stitch` entry point
 ├── annotate.zig      annotation model and export-time compositing
 ├── svg.zig           minimal SVG renderer for the embedded icon set
 ├── png.zig           PNG encode/decode (libpng + zlib)

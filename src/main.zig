@@ -1,46 +1,28 @@
 const std = @import("std");
-const types = @import("types.zig");
 const wayland_mod = @import("wayland.zig");
 const capture_mod = @import("capture.zig");
 const overlay_ui = @import("overlay_ui.zig");
-const stitch_cli = @import("stitch_cli.zig");
 const png = @import("png.zig");
 const clipboard = @import("app.zig");
 const util = @import("util.zig");
 const annotate = @import("annotate.zig");
 const c = @import("c");
 
-const ImageBuffer = types.ImageBuffer;
 const WaylandConnection = wayland_mod.WaylandConnection;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.page_allocator;
 
-    // Directly access args from the vector
     const raw_args = init.args.vector;
-    const command = if (raw_args.len > 1) std.mem.span(raw_args[1]) else null;
-
-    if (command == null) {
-        try runGuiMode(allocator);
-        return;
+    if (raw_args.len > 1) {
+        const cmd = std.mem.span(raw_args[1]);
+        if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+            printUsage();
+            return;
+        }
     }
 
-    const cmd = command.?;
-
-    if (std.mem.eql(u8, cmd, "capture")) {
-        // For capture mode, collect remaining args manually
-        try runCaptureMode(allocator, raw_args);
-    } else if (std.mem.eql(u8, cmd, "overlay")) {
-        try runOverlayMode(allocator);
-    } else if (std.mem.eql(u8, cmd, "snap")) {
-        try runSnapMode(allocator, raw_args);
-    } else if (std.mem.eql(u8, cmd, "stitch")) {
-        try stitch_cli.run(allocator, raw_args[2..]);
-    } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
-        printUsage();
-    } else {
-        try runGuiMode(allocator);
-    }
+    try runGuiMode(allocator);
 }
 
 fn printUsage() void {
@@ -48,20 +30,11 @@ fn printUsage() void {
         \\pinshot - Screenshot tool with scroll-stitching for Hyprland
         \\
         \\Usage:
-        \\  pinshot                  Launch interactive GUI (overlay → select → save/copy)
-        \\  pinshot capture [opts]   CLI: capture a region and save to file
-        \\  pinshot overlay          Test: show layer shell overlay, print selection coords
-        \\  pinshot snap [opts]      CLI: full flow (overlay + capture + clipboard)
-        \\  pinshot stitch <files>   CLI: stitch multiple images vertically
+        \\  pinshot            Launch the interactive UI (select → annotate → scroll-capture → save / copy)
+        \\  pinshot --help     Show this help
         \\
-        \\Options:
-        \\  -o, --output <name>   Output name (default: DP-1)
-        \\  -x, --x <px>          Capture region x
-        \\  -y, --y <px>          Capture region y
-        \\  -w, --width <px>      Capture region width
-        \\  -h, --height <px>     Capture region height
-        \\  -f, --file <path>     Output file path
-        \\  --min-overlap <ratio> Minimum overlap ratio for stitch (default: 0.3)
+        \\For command-line image stitching, use the standalone binary:
+        \\  pinshot-stitch <img1> <img2> [...] [-o out.png] [--min-overlap N] [--max-overlap N]
         \\
     , .{});
 }
@@ -154,123 +127,6 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
         std.debug.print("Copied to clipboard\n", .{});
     } else {
         std.debug.print("Cancelled\n", .{});
-    }
-}
-
-// ---- Mode: overlay (layer shell test) ----
-fn runOverlayMode(allocator: std.mem.Allocator) !void {
-    std.debug.print("Gate 2: Layer Shell Overlay — stays on current workspace\n", .{});
-    const output_name = try getOutputName(allocator);
-    var conn = try WaylandConnection.init(allocator, output_name);
-    defer conn.deinit();
-    try wayland_mod.setupRegistry(&conn);
-    try wayland_mod.getOutputInfo(&conn);
-
-    if (conn.layer_shell == null) {
-        std.debug.print("Error: zwlr_layer_shell_v1 not available\n", .{});
-        return;
-    }
-
-    var overlay = overlay_ui.SelectionOverlay.init(&conn, allocator);
-    defer overlay.deinit();
-
-    const selection = try overlay.run();
-    if (selection) |sel| {
-        std.debug.print("Selection: {}x{}+{}+{}\n", .{ sel.w, sel.h, sel.x, sel.y });
-    }
-}
-
-// ---- Mode: capture ----
-fn runCaptureMode(allocator: std.mem.Allocator, raw_args: []const [*:0]const u8) !void {
-    var output_name: [:0]const u8 = try getOutputName(allocator);
-    var rect = types.Rect.init(0, 0, 3440, 1440);
-    var filepath: ?[]const u8 = null;
-
-    // Start from index 2 (skip program name and "capture")
-    var i: usize = 2;
-    while (i < raw_args.len) : (i += 1) {
-        const arg = std.mem.span(raw_args[i]);
-        if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
-            i += 1;
-            if (i < raw_args.len) output_name = std.mem.span(raw_args[i]);
-        } else if (std.mem.eql(u8, arg, "-x")) {
-            i += 1;
-            if (i < raw_args.len) rect.x = try std.fmt.parseInt(i32, std.mem.span(raw_args[i]), 10);
-        } else if (std.mem.eql(u8, arg, "-y")) {
-            i += 1;
-            if (i < raw_args.len) rect.y = try std.fmt.parseInt(i32, std.mem.span(raw_args[i]), 10);
-        } else if (std.mem.eql(u8, arg, "-w")) {
-            i += 1;
-            if (i < raw_args.len) rect.w = try std.fmt.parseInt(i32, std.mem.span(raw_args[i]), 10);
-        } else if (std.mem.eql(u8, arg, "-h")) {
-            i += 1;
-            if (i < raw_args.len) rect.h = try std.fmt.parseInt(i32, std.mem.span(raw_args[i]), 10);
-        } else if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--file")) {
-            i += 1;
-            if (i < raw_args.len) filepath = std.mem.span(raw_args[i]);
-        }
-    }
-
-    const path = filepath orelse blk: {
-        const home = "/tmp"; // TODO: use init.environ
-    _ = &home;
-        break :blk try std.fmt.allocPrint(allocator, "{s}/pinshot_{d}.png", .{ home, @as(u64, 0) });
-    };
-
-    var conn = try WaylandConnection.init(allocator, output_name);
-    defer conn.deinit();
-    try wayland_mod.setupRegistry(&conn);
-    try wayland_mod.getOutputInfo(&conn);
-
-    if (conn.screencopy_manager == null) {
-        std.debug.print("Error: zwlr_screencopy_manager_v1 not available.\n", .{});
-        return error.CaptureFailed;
-    }
-
-    try capture_mod.captureToPng(allocator, &conn, rect, path);
-}
-
-// ---- Mode: snap (Gate 3 full flow) ----
-fn runSnapMode(allocator: std.mem.Allocator, raw_args: []const [*:0]const u8) !void {
-    var save_path: ?[]const u8 = null;
-    var i: usize = 2;
-    while (i < raw_args.len) : (i += 1) {
-        const arg = std.mem.span(raw_args[i]);
-        if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--file")) {
-            i += 1;
-            if (i < raw_args.len) save_path = std.mem.span(raw_args[i]);
-        }
-    }
-
-    const output_name = try getOutputName(allocator);
-    var conn = try WaylandConnection.init(allocator, output_name);
-    defer conn.deinit();
-    try wayland_mod.setupRegistry(&conn);
-    try wayland_mod.getOutputInfo(&conn);
-
-    if (conn.layer_shell == null) return error.WaylandConnectionFailed;
-
-    var overlay = overlay_ui.SelectionOverlay.init(&conn, allocator);
-    defer overlay.deinit();
-
-    const selection = try overlay.run();
-    if (selection) |sel| {
-        var img = try capture_mod.captureRegion(allocator, &conn, sel);
-        defer img.deinit(allocator);
-        const path = save_path orelse blk: {
-            const home = std.c.getenv("HOME") orelse "/tmp";
-            const dir = try std.fmt.allocPrint(allocator, "{s}/Pictures/pinshot", .{home});
-            _ = c.mkdir(@ptrCast(dir.ptr), 0o755);
-            break :blk try std.fmt.allocPrint(allocator, "{s}/pinshot_{d}.png", .{ dir, @as(u64, @bitCast(c.time(null))) });
-        };
-
-        var png_buf = try util.PngBufferWriter.init(allocator, 1024 * 1024);
-        defer png_buf.deinit();
-        try png.writePng(allocator, png_buf.writer(), img);
-        try util.writeFile(path, png_buf.items());
-        std.debug.print("Saved: {s}\n", .{path});
-
-        clipboard.copyToClipboard(allocator, img) catch {};
     }
 }
 
