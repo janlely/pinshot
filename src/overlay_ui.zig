@@ -87,6 +87,7 @@ const BTN_H: f64 = 36;
 const BTN_GAP: f64 = 5;
 const PAD: f64 = 8;
 const SUB_H: f64 = 36;
+const SUB_GAP: f64 = 6; // vertical gap between the toolbar and its sub-toolbar
 const TOOLBAR_GAP: f64 = 8; // vertical gap between the selection and the toolbar
 const ICON: f64 = 24; // rendered icon content size, centered in the button
 const SIG_STEP: u32 = 8; // horizontal decimation for the scroll-change signature
@@ -268,6 +269,12 @@ pub const SelectionOverlay = struct {
     preedit: std.ArrayList(u8),
     sub_layout: SubLayout,
     dragging_slider: ?Slider,
+    toolbar_ox: f64,
+    toolbar_oy: f64,
+    toolbar_bg: BtnRect,
+    dragging_toolbar: bool,
+    drag_grab_dx: f64,
+    drag_grab_dy: f64,
     scroll_locked: bool,
     cursor_visible: bool,
     cursor_theme: ?*c.struct_wl_cursor_theme,
@@ -312,6 +319,12 @@ pub const SelectionOverlay = struct {
             .preedit = std.ArrayList(u8).empty,
             .sub_layout = std.mem.zeroes(SubLayout),
             .dragging_slider = null,
+            .toolbar_ox = 0,
+            .toolbar_oy = 0,
+            .toolbar_bg = std.mem.zeroes(BtnRect),
+            .dragging_toolbar = false,
+            .drag_grab_dx = 0,
+            .drag_grab_dy = 0,
             .scroll_locked = false,
             .cursor_visible = true,
             .cursor_theme = null,
@@ -717,19 +730,60 @@ pub const SelectionOverlay = struct {
         return tb_x;
     }
 
+    /// Best-effort vertical placement for the toolbar: below the selection
+    /// (preferred), then above it, then inside near its bottom border. The manual
+    /// drag offset (toolbar_ox/toolbar_oy) is applied on top.
+    fn toolbarGeom(self: *SelectionOverlay) struct { bg_x: f64, bg_y: f64, tb_x: f64, tb_y: f64, w: f64, need: f64 } {
+        const sx = @min(self.sel_start_x, self.sel_end_x);
+        const sy = @min(self.sel_start_y, self.sel_end_y);
+        const sw = @abs(self.sel_end_x - self.sel_start_x);
+        const sh = @abs(self.sel_end_y - self.sel_start_y);
+        const total_w = @as(f64, @floatFromInt(ANNOTATE_KINDS.len)) * BTN_W + @as(f64, @floatFromInt(ANNOTATE_KINDS.len - 1)) * BTN_GAP;
+        const has_sub = self.active_tool != null;
+        const need = BTN_H + 2.0 * PAD + (if (has_sub) SUB_H + 6.0 else 0.0);
+
+        const scr_h = @as(f64, @floatFromInt(self.height));
+        var bg_y: f64 = undefined;
+        const below_top = sy + sh + TOOLBAR_GAP;
+        const above_top = sy - TOOLBAR_GAP - need;
+        if (below_top + need <= scr_h - PAD) {
+            bg_y = below_top;
+        } else if (above_top >= PAD) {
+            bg_y = above_top;
+        } else {
+            bg_y = sy + sh - need - PAD;
+        }
+
+        const tb_x_auto = self.centeredToolbarX(sx, sw, total_w);
+        return .{
+            .bg_x = tb_x_auto - PAD + self.toolbar_ox,
+            .bg_y = bg_y + self.toolbar_oy,
+            .tb_x = tb_x_auto + self.toolbar_ox,
+            .tb_y = bg_y + PAD + self.toolbar_oy,
+            .w = total_w,
+            .need = need,
+        };
+    }
+
     fn renderToolbar(self: *SelectionOverlay, cr: ?*c.cairo_t, sx: f64, sy: f64, sw: f64, sh: f64) void {
-        const count = ANNOTATE_KINDS.len;
-        const total_w = @as(f64, @floatFromInt(count)) * BTN_W + @as(f64, @floatFromInt(count - 1)) * BTN_GAP;
-        const bg_y = sy + sh + TOOLBAR_GAP; // visible gap between selection and toolbar
-        const tb_y = bg_y + PAD;
-        const tb_x = self.centeredToolbarX(sx, sw, total_w);
+        _ = sx;
+        _ = sy;
+        _ = sw;
+        _ = sh;
+        const g = self.toolbarGeom();
+        const total_w = g.w;
+        const tb_x = g.tb_x;
+        const tb_y = g.tb_y;
+
+        // Store the white background rect for drag hit-testing.
+        self.toolbar_bg = .{ .x = g.bg_x, .y = g.bg_y, .w = total_w + 2 * PAD, .h = BTN_H + 2 * PAD };
 
         // White toolbar background.
         c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-        c.cairo_rectangle(cr, tb_x - PAD, bg_y, total_w + 2 * PAD, BTN_H + 2 * PAD);
+        c.cairo_rectangle(cr, self.toolbar_bg.x, self.toolbar_bg.y, self.toolbar_bg.w, self.toolbar_bg.h);
         _ = c.cairo_fill(cr);
 
-        self.btn_count = count;
+        self.btn_count = ANNOTATE_KINDS.len;
         for (ANNOTATE_KINDS, 0..) |kind, i| {
             const bx = tb_x + @as(f64, @floatFromInt(i)) * (BTN_W + BTN_GAP);
             self.btn_rects[i] = .{ .x = bx, .y = tb_y, .w = BTN_W, .h = BTN_H };
@@ -748,8 +802,24 @@ pub const SelectionOverlay = struct {
         }
 
         if (self.active_tool != null) {
-            self.renderSubToolbar(cr, tb_x, tb_y + BTN_H + 6, total_w);
+            // Sub-toolbar defaults below the parent with a small gap; flip above
+            // when there is not enough room below.
+            const sub_y = blk: {
+                const below = g.bg_y + BTN_H + 2 * PAD + SUB_GAP;
+                if (below + SUB_H <= @as(f64, @floatFromInt(self.height)) - PAD) break :blk below;
+                break :blk g.bg_y - SUB_GAP - SUB_H;
+            };
+            self.renderSubToolbar(cr, tb_x, sub_y, total_w);
         }
+    }
+
+    fn hitToolbarBackground(self: *SelectionOverlay, px: f64, py: f64) bool {
+        const bg = self.toolbar_bg;
+        if (px < bg.x or px > bg.x + bg.w or py < bg.y or py > bg.y + bg.h) return false;
+        for (0..self.btn_count) |i| {
+            if (inside(self.btn_rects[i], px, py)) return false;
+        }
+        return true;
     }
 
     fn computeSubLayout(tb_x: f64, sub_y: f64, mosaic: bool) SubLayout {
@@ -1187,6 +1257,9 @@ pub const SelectionOverlay = struct {
     fn restartSelection(self: *SelectionOverlay) void {
         if (self.editing_text) self.commitText();
         self.freeBase();
+        self.toolbar_ox = 0;
+        self.toolbar_oy = 0;
+        self.dragging_toolbar = false;
         self.state = .Selecting;
         self.sel_start_x = self.pointer_x;
         self.sel_start_y = self.pointer_y;
@@ -1535,7 +1608,11 @@ fn pointerMotion(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, sx: c.wl_fixed_t,
             self.dirty = true;
         },
         .Annotating => {
-            if (self.dragging_slider) |sl| {
+            if (self.dragging_toolbar) {
+                self.toolbar_ox = px - self.drag_grab_dx;
+                self.toolbar_oy = py - self.drag_grab_dy;
+                self.dirty = true;
+            } else if (self.dragging_slider) |sl| {
                 self.updateSlider(sl, px);
             } else if (self.draft != null) {
                 self.updateDraft(px, py);
@@ -1593,16 +1670,28 @@ fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u
                                 self.dirty = true;
                             },
                         }
+                    } else if (self.hitToolbarBackground(px, py)) {
+                        self.dragging_toolbar = true;
+                        self.drag_grab_dx = px - self.toolbar_ox;
+                        self.drag_grab_dy = py - self.toolbar_oy;
                     } else if (self.pointInSelection(px, py)) {
                         self.startDraw(px, py);
                     } else {
                         self.restartSelection();
                     }
                 } else {
-                    self.restartSelection();
+                    if (self.hitToolbarBackground(px, py)) {
+                        self.dragging_toolbar = true;
+                        self.drag_grab_dx = px - self.toolbar_ox;
+                        self.drag_grab_dy = py - self.toolbar_oy;
+                    } else {
+                        self.restartSelection();
+                    }
                 }
             } else {
-                if (self.dragging_slider != null) {
+                if (self.dragging_toolbar) {
+                    self.dragging_toolbar = false;
+                } else if (self.dragging_slider != null) {
                     self.dragging_slider = null;
                 } else if (self.draft != null) {
                     self.commitDraft();
