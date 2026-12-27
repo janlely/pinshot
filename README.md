@@ -3,18 +3,30 @@
 A screenshot tool for Hyprland with a full annotation toolbar and vertical
 scroll-capture stitching, written in [Zig](https://ziglang.org/).
 
+## Screenshots
+
+**Annotation** — tool toolbar, the per-tool sub-toolbar, and annotations applied
+live on the selection:
+
+<p align="center"><img src="annotation.png" width="720" alt="Annotation mode"></p>
+
+**Scroll capture** — a fixed region is scrolled and stitched automatically, with
+a live thumbnail preview growing beside the selection:
+
+<p align="center"><img src="scroll-capture.png" width="720" alt="Scroll capture mode"></p>
+
 ## Features
 
 - **Selection overlay** — full-screen semi-transparent mask with drag-to-select.
 - **Annotation** — freehand pencil, rectangle, ellipse, line, arrow, mosaic
-  (pixelation) and text, each with a sub-toolbar for stroke size, opacity and
-  color, plus an undo stack.
+  (block-mean / blur / solid fill) and text (with IME support), each with a
+  sub-toolbar for stroke size, opacity and color, plus an undo stack.
 - **Output** — save to `~/Pictures/pinshot` and copy to the clipboard as
   `image/png`.
 - **Scroll capture** — lock a fixed region, scroll the page and stitch the
-  captured frames vertically with a foreground-weighted MAE overlap search.
-- **Polish** — icon-only toolbar (embedded SVG icons), blinking text caret,
-  crosshair/default cursor states, keyboard shortcuts.
+  captured frames automatically, with a live thumbnail preview of the result.
+- **Polish** — icon-only toolbar (embedded SVG icons), smart toolbar placement,
+  blinking text caret, crosshair/default cursor states, keyboard shortcuts.
 
 ## Requirements
 
@@ -55,11 +67,10 @@ pinshot-stitch a.png b.png  # stitch multiple PNGs vertically → stitched.png
 | selection      | drag           | draw selection box            |
 | annotating     | `Enter`        | save                          |
 | annotating     | `Esc`          | exit                          |
-| text input     | letters/digits | type (ASCII only)             |
+| text input     | letters/digits | type (via fcitx / IME)        |
 | text input     | `Backspace`    | delete last character         |
 | text input     | `Enter`        | commit text                   |
 | text input     | `Esc`          | cancel text                   |
-| scroll capture | `a`            | grab next frame               |
 | scroll capture | `Enter`        | save                          |
 | scroll capture | `Esc`          | cancel / exit                 |
 
@@ -83,14 +94,16 @@ src/
 ```
 
 The overlay is rendered with cairo into a `zwlr_layer_surface_v1` buffer; the
-pixel-accurate capture uses `zwlr_screencopy_manager_v1`. Annotation layers are
-kept separate from the base image and composited only at export time.
+pixel-accurate capture uses `zwlr_screencopy_manager_v1`. Mosaic effects are
+applied to a captured base image live, so they are visible in the overlay;
+the remaining annotations are composited at export time.
 
 ## Notes
 
-- **Mosaic** is applied to the base pixels at export as area-average
-  downscaling + nearest-neighbor upscaling; the live preview shows a grid hint.
-- **Text** annotations accept basic ASCII characters only (no IME).
+- **Mosaic** has three modes — block-mean (area-average pixelation), blur
+  (separable box blur) and solid fill — applied to the base pixels live.
+- **Text** annotations use `zwp_text_input_v3`, so fcitx (e.g. Chinese) input is
+  supported.
 - **Clipboard** on Wayland is dropped when the owning client disconnects, so
   copy forks a small background process that keeps serving the selection after
   the main process exits. A clipboard manager (e.g. `cliphist`, `wl-clip-persist`)
