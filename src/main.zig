@@ -1,14 +1,13 @@
 const std = @import("std");
-const wayland_mod = @import("wayland.zig");
-const capture_mod = @import("capture.zig");
-const overlay_ui = @import("overlay_ui.zig");
+const backend = @import("backend.zig");
 const png = @import("png.zig");
 const clipboard = @import("app.zig");
 const util = @import("util.zig");
 const annotate = @import("annotate.zig");
 const c = @import("c");
 
-const WaylandConnection = wayland_mod.WaylandConnection;
+const wl = backend.wl;
+const WaylandConnection = wl.Connection;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.page_allocator;
@@ -46,8 +45,8 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
     // Connect to Wayland
     var conn = try WaylandConnection.init(allocator, output_name);
     defer conn.deinit();
-    try wayland_mod.setupRegistry(&conn);
-    try wayland_mod.getOutputInfo(&conn);
+    try wl.setupRegistry(&conn);
+    try wl.getOutputInfo(&conn);
 
     if (conn.layer_shell == null) {
         std.debug.print("Error: zwlr_layer_shell_v1 not available\n", .{});
@@ -55,7 +54,7 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
     }
 
     // Run the layer shell selection overlay (stays on current workspace)
-    var overlay = overlay_ui.SelectionOverlay.init(&conn, allocator);
+    var overlay = wl.SelectionOverlay.init(&conn, allocator);
     defer overlay.deinit();
 
     std.debug.print("Selection overlay active — drag to select, Enter to confirm, ESC to cancel\n", .{});
@@ -77,7 +76,7 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
             };
             // Bake annotations drawn before entering scroll mode, offset by the
             // border ring that scroll captures crop out of every frame.
-            try annotate.compositeAll(allocator, &result_img, overlay.getAnnotations(), sel.x + capture_mod.BorderRing, sel.y + capture_mod.BorderRing);
+            try annotate.compositeAll(allocator, &result_img, overlay.getAnnotations(), sel.x + wl.BorderRing, sel.y + wl.BorderRing);
 
             for (overlay.getStitchResults(), 0..) |r, idx| {
                 std.debug.print("  Segment {d}: overlap={d}, score={d:.2}, confident={}\n", .{ idx + 2, r.overlap, r.score, r.confident });
@@ -102,7 +101,7 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
         }
 
         // Normal single-frame capture
-        var img = capture_mod.captureRegion(allocator, &conn, sel) catch |err| {
+        var img = wl.captureRegion(allocator, &conn, sel) catch |err| {
             std.debug.print("Capture failed: {}\n", .{err});
             return;
         };

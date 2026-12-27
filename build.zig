@@ -10,6 +10,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Select the graphics-environment backend at build time (`-Dbackend=...`)
+    // and expose it to the Zig code via `@import("build_options")`.
+    const backend = resolveBackend(b);
+    const backend_opts = b.addOptions();
+    backend_opts.addOption([]const u8, "backend", backend);
+    root_module.addOptions("build_options", backend_opts);
+
     // Icons live in `icons/` (outside the main module's `src/` package root),
     // so they are embedded through a dedicated module rooted at `icons/`.
     const icons_module = b.createModule(.{
@@ -165,4 +172,27 @@ pub fn build(b: *std.Build) void {
     });
     const run_svg_tests = b.addRunArtifact(svg_tests);
     test_step.dependOn(&run_svg_tests.step);
+}
+
+/// Resolve the requested backend to a concrete name, auto-detecting from the
+/// build environment when `-Dbackend=auto` (the default).
+fn resolveBackend(b: *std.Build) []const u8 {
+    const requested = b.option([]const u8, "backend", "Graphics backend: auto, wlroots, x11, gnome, kde (default: auto)") orelse "auto";
+    if (!std.mem.eql(u8, requested, "auto")) return requested;
+
+    const env = b.graph.environ_map;
+    const session_type = env.get("XDG_SESSION_TYPE") orelse "";
+    const is_wayland = env.get("WAYLAND_DISPLAY") != null or std.mem.eql(u8, session_type, "wayland");
+    const is_x11 = env.get("DISPLAY") != null or std.mem.eql(u8, session_type, "x11");
+
+    if (is_wayland) {
+        // TODO: once the GNOME and KDE backends land, detect them here via
+        // XDG_CURRENT_DESKTOP / XDG_SESSION_DESKTOP. For now all Wayland maps to
+        // the wlroots backend.
+        return "wlroots";
+    }
+    if (is_x11) return "x11";
+
+    // No detectable session (e.g. inside a Nix build sandbox): default to wlroots.
+    return "wlroots";
 }
