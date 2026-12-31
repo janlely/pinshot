@@ -19,6 +19,7 @@ let
     fontconfig
     freetype
     libxkbcommon
+    pipewire
   ];
 
   # Compute PKG_CONFIG_PATH from all packages
@@ -42,7 +43,7 @@ let
   pkgConfigPkgs = [
     "wayland-client" "wayland-cursor" "gtk4" "cairo" "zlib"
     "gdk-pixbuf-2.0" "libpng16" "glib-2.0" "pango" "harfbuzz"
-    "freetype2" "pixman-1" "fontconfig"
+    "freetype2" "pixman-1" "fontconfig" "libpipewire-0.3"
   ];
 
   # Script to extract -I flags at shell start

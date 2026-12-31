@@ -1,13 +1,14 @@
 const std = @import("std");
 const backend = @import("backend.zig");
+const overlay_ui = @import("overlay_ui.zig");
+const types = @import("types.zig");
 const png = @import("png.zig");
 const clipboard = @import("app.zig");
 const util = @import("util.zig");
 const annotate = @import("annotate.zig");
 const c = @import("c");
 
-const wl = backend.wl;
-const WaylandConnection = wl.Connection;
+const WaylandConnection = backend.Connection;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.page_allocator;
@@ -26,7 +27,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
 fn printUsage() void {
     std.debug.print(
-        \\pinshot - Screenshot tool with scroll-stitching for Hyprland
+        \\pinshot - Screenshot tool with scroll-stitching for Linux Wayland
         \\
         \\Usage:
         \\  pinshot            Launch the interactive UI (select → annotate → scroll-capture → save / copy)
@@ -45,17 +46,28 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
     // Connect to Wayland
     var conn = try WaylandConnection.init(allocator, output_name);
     defer conn.deinit();
-    try wl.setupRegistry(&conn);
-    try wl.getOutputInfo(&conn);
+    try backend.setupRegistry(&conn);
+    try backend.getOutputInfo(&conn);
 
-    if (conn.layer_shell == null) {
-        std.debug.print("Error: zwlr_layer_shell_v1 not available\n", .{});
+    if (!backend.shellAvailable(&conn)) {
+        std.debug.print("Error: the compositor does not expose the overlay interface this backend needs\n", .{});
         return error.WaylandConnectionFailed;
     }
 
-    // Run the layer shell selection overlay (stays on current workspace)
-    var overlay = wl.SelectionOverlay.init(&conn, allocator);
+    // For backends that can't composite a transparent fullscreen overlay,
+    // capture the whole desktop once now, before the overlay becomes visible.
+    var background: ?types.ImageBuffer = null;
+    if (backend.needsOpaqueBackground()) {
+        background = backend.captureOutput(allocator, &conn) catch |err| blk: {
+            std.debug.print("Background capture failed: {}\n", .{err});
+            break :blk null;
+        };
+    }
+
+    // Run the full-screen selection overlay (stays on the current workspace)
+    var overlay = overlay_ui.SelectionOverlay.init(&conn, allocator);
     defer overlay.deinit();
+    overlay.setBackground(background);
 
     std.debug.print("Selection overlay active — drag to select, Enter to confirm, ESC to cancel\n", .{});
 
@@ -76,7 +88,7 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
             };
             // Bake annotations drawn before entering scroll mode, offset by the
             // border ring that scroll captures crop out of every frame.
-            try annotate.compositeAll(allocator, &result_img, overlay.getAnnotations(), sel.x + wl.BorderRing, sel.y + wl.BorderRing);
+            try annotate.compositeAll(allocator, &result_img, overlay.getAnnotations(), sel.x + backend.BorderRing, sel.y + backend.BorderRing);
 
             for (overlay.getStitchResults(), 0..) |r, idx| {
                 std.debug.print("  Segment {d}: overlap={d}, score={d:.2}, confident={}\n", .{ idx + 2, r.overlap, r.score, r.confident });
@@ -101,9 +113,17 @@ fn runGuiMode(allocator: std.mem.Allocator) !void {
         }
 
         // Normal single-frame capture
-        var img = wl.captureRegion(allocator, &conn, sel) catch |err| {
-            std.debug.print("Capture failed: {}\n", .{err});
-            return;
+        var img = if (overlay.getBackground()) |bg|
+            bg.crop(allocator, @intCast(sel.x), @intCast(sel.y), @intCast(sel.w), @intCast(sel.h)) catch |err| {
+                std.debug.print("Crop failed: {}\n", .{err});
+                return;
+            }
+        else blk: {
+            if (backend.needsHideBeforeCapture()) overlay.hideOverlay();
+            break :blk (backend.captureRegion(allocator, &conn, sel) catch |err| {
+                std.debug.print("Capture failed: {}\n", .{err});
+                return;
+            });
         };
         defer img.deinit(allocator);
         try annotate.compositeAll(allocator, &img, overlay.getAnnotations(), sel.x, sel.y);

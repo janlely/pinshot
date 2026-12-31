@@ -2,7 +2,8 @@ const std = @import("std");
 const c = @import("c");
 const types = @import("types.zig");
 const wayland_mod = @import("wayland.zig");
-const capture_mod = @import("capture.zig");
+const backend = @import("backend.zig");
+const shell_mod = @import("shell.zig");
 const stitch = @import("stitch.zig");
 const annotate = @import("annotate.zig");
 const svg = @import("svg.zig");
@@ -11,6 +12,7 @@ const png = @import("png.zig");
 const util = @import("util.zig");
 
 const WaylandConnection = wayland_mod.WaylandConnection;
+const Shell = shell_mod.Shell;
 
 const State = enum { Idle, Selecting, Annotating, ScrollingCapture, Done };
 const Action = enum { None, Save, Copy, ScrollSS, ScrollCopy, Cancel };
@@ -40,9 +42,9 @@ const BtnKind = enum {
 };
 
 const ANNOTATE_KINDS = [_]BtnKind{
-    .tool_pencil,  .tool_rect,  .tool_ellipse, .tool_line,
-    .tool_arrow,   .tool_mosaic, .tool_text,
-    .undo,         .exit,        .save,         .copy,         .scroll,
+    .tool_pencil, .tool_rect,   .tool_ellipse, .tool_line,
+    .tool_arrow,  .tool_mosaic, .tool_text,    .undo,
+    .exit,        .save,        .copy,         .scroll,
 };
 const STRIP_KINDS = [_]BtnKind{ .strip_save, .strip_copy, .strip_cancel };
 
@@ -136,12 +138,53 @@ fn colorEq(a: annotate.Color, b: annotate.Color) bool {
 
 fn mapKeyToChar(key: u32) ?u8 {
     return switch (key) {
-        2 => '1', 3 => '2', 4 => '3', 5 => '4', 6 => '5', 7 => '6', 8 => '7', 9 => '8', 10 => '9', 11 => '0',
-        16 => 'q', 17 => 'w', 18 => 'e', 19 => 'r', 20 => 't', 21 => 'y', 22 => 'u', 23 => 'i', 24 => 'o', 25 => 'p',
-        30 => 'a', 31 => 's', 32 => 'd', 33 => 'f', 34 => 'g', 35 => 'h', 36 => 'j', 37 => 'k', 38 => 'l',
-        44 => 'z', 45 => 'x', 46 => 'c', 47 => 'v', 48 => 'b', 49 => 'n', 50 => 'm',
+        2 => '1',
+        3 => '2',
+        4 => '3',
+        5 => '4',
+        6 => '5',
+        7 => '6',
+        8 => '7',
+        9 => '8',
+        10 => '9',
+        11 => '0',
+        16 => 'q',
+        17 => 'w',
+        18 => 'e',
+        19 => 'r',
+        20 => 't',
+        21 => 'y',
+        22 => 'u',
+        23 => 'i',
+        24 => 'o',
+        25 => 'p',
+        30 => 'a',
+        31 => 's',
+        32 => 'd',
+        33 => 'f',
+        34 => 'g',
+        35 => 'h',
+        36 => 'j',
+        37 => 'k',
+        38 => 'l',
+        44 => 'z',
+        45 => 'x',
+        46 => 'c',
+        47 => 'v',
+        48 => 'b',
+        49 => 'n',
+        50 => 'm',
         57 => ' ',
-        12 => '-', 13 => '=', 52 => '.', 53 => '/', 39 => ';', 40 => '\'', 51 => ',', 26 => '[', 27 => ']', 43 => '\\',
+        12 => '-',
+        13 => '=',
+        52 => '.',
+        53 => '/',
+        39 => ';',
+        40 => '\'',
+        51 => ',',
+        26 => '[',
+        27 => ']',
+        43 => '\\',
         else => null,
     };
 }
@@ -212,17 +255,16 @@ fn scrolledPastMin(prev: []const u8, cur: []const u8, w: u32, h: u32, min_shift_
 
 pub const SelectionOverlay = struct {
     conn: *WaylandConnection,
-    surface: ?*c.wl_surface,
-    layer_surface: ?*c.struct_zwlr_layer_surface_v1,
+    shell: Shell,
     shm_pool: ?*c.wl_shm_pool,
     buffers: [2]ShmSlot,
     current_buffer: u32,
+    buf_width: i32,
+    buf_height: i32,
     cairo_surface: ?*c.cairo_surface_t,
     cairo_cr: ?*c.cairo_t,
     pointer: ?*c.wl_pointer,
     keyboard: ?*c.wl_keyboard,
-    width: i32,
-    height: i32,
     state: State,
     pending_action: Action,
     sel_start_x: f64,
@@ -231,19 +273,20 @@ pub const SelectionOverlay = struct {
     sel_end_y: f64,
     pointer_x: f64,
     pointer_y: f64,
-    should_close: bool,
-    configured: bool,
     dirty: bool,
     allocator: std.mem.Allocator,
     btn_rects: [16]BtnRect,
     btn_count: usize,
     frame_count: u32,
     accumulated: ?types.ImageBuffer,
+    prev_accumulated: ?types.ImageBuffer,
     stitch_results: ?std.ArrayList(types.OverlapResult),
     last_result: ?types.OverlapResult,
     last_confident: bool,
     pending_capture: bool,
     first_capture_done: bool,
+    scroll_paused: bool,
+    preview_on_left: bool,
     last_sig: ?[]u8,
     frame_dump_dir: ?[]u8,
     frame_dump_count: u32,
@@ -253,6 +296,10 @@ pub const SelectionOverlay = struct {
     annotations: std.ArrayList(annotate.Annotation),
     draft: ?annotate.Draft,
     base_img: ?types.ImageBuffer,
+    // Full-screen opaque backdrop for backends that can't composite a
+    // transparent fullscreen overlay (GNOME). Its pixels are the "screen" the
+    // overlay shows and crops from.
+    background: ?types.ImageBuffer,
     base_x: i32,
     base_y: i32,
     active_tool: ?annotate.Kind,
@@ -276,26 +323,57 @@ pub const SelectionOverlay = struct {
     drag_grab_dx: f64,
     drag_grab_dy: f64,
     scroll_locked: bool,
+    scroll_hidden: bool,
     cursor_visible: bool,
     cursor_theme: ?*c.struct_wl_cursor_theme,
     cursor_surface: ?*c.wl_surface,
     pointer_serial: u32,
+    pointer_on_control: bool,
+
+    // Scroll control bar (GNOME-only): a small focused toplevel shown while
+    // the full-screen overlay is hidden during scroll capture.
+    control: Shell,
+    control_buffer: ?*c.wl_buffer,
+    control_shm_pool: ?*c.wl_shm_pool,
+    control_data: []u8,
+    control_size: usize,
+    control_active: bool,
 
     const ShmSlot = struct { buffer: ?*c.wl_buffer, data: []u8, size: usize };
 
     pub fn init(conn: *WaylandConnection, allocator: std.mem.Allocator) SelectionOverlay {
         return .{
-            .conn = conn, .surface = null, .layer_surface = null, .shm_pool = null,
-            .buffers = [_]ShmSlot{.{ .buffer = null, .data = &.{}, .size = 0 }, .{ .buffer = null, .data = &.{}, .size = 0 }},
-            .current_buffer = 0, .cairo_surface = null, .cairo_cr = null, .pointer = null, .keyboard = null,
-            .width = 0, .height = 0, .state = .Idle, .pending_action = .None,
-            .sel_start_x = 0, .sel_start_y = 0, .sel_end_x = 0, .sel_end_y = 0,
-            .pointer_x = 0, .pointer_y = 0,
+            .conn = conn,
+            .shell = .{},
+            .shm_pool = null,
+            .buffers = [_]ShmSlot{ .{ .buffer = null, .data = &.{}, .size = 0 }, .{ .buffer = null, .data = &.{}, .size = 0 } },
+            .current_buffer = 0,
+            .buf_width = 0,
+            .buf_height = 0,
+            .cairo_surface = null,
+            .cairo_cr = null,
+            .pointer = null,
+            .keyboard = null,
+            .state = .Idle,
+            .pending_action = .None,
+            .sel_start_x = 0,
+            .sel_start_y = 0,
+            .sel_end_x = 0,
+            .sel_end_y = 0,
+            .pointer_x = 0,
+            .pointer_y = 0,
             .btn_rects = std.mem.zeroes([16]BtnRect),
             .btn_count = 0,
             .frame_count = 0,
-            .accumulated = null, .stitch_results = null, .last_result = null,
-            .last_confident = false, .pending_capture = false, .first_capture_done = false,
+            .accumulated = null,
+            .prev_accumulated = null,
+            .stitch_results = null,
+            .last_result = null,
+            .last_confident = false,
+            .pending_capture = false,
+            .first_capture_done = false,
+            .scroll_paused = false,
+            .preview_on_left = true,
             .last_sig = null,
             .frame_dump_dir = null,
             .frame_dump_count = 0,
@@ -303,6 +381,7 @@ pub const SelectionOverlay = struct {
             .annotations = std.ArrayList(annotate.Annotation).empty,
             .draft = null,
             .base_img = null,
+            .background = null,
             .base_x = 0,
             .base_y = 0,
             .active_tool = null,
@@ -326,17 +405,31 @@ pub const SelectionOverlay = struct {
             .drag_grab_dx = 0,
             .drag_grab_dy = 0,
             .scroll_locked = false,
+            .scroll_hidden = false,
             .cursor_visible = true,
             .cursor_theme = null,
             .cursor_surface = null,
             .pointer_serial = 0,
-            .should_close = false, .configured = false, .dirty = true, .allocator = allocator,
+            .pointer_on_control = false,
+            .control = .{},
+            .control_buffer = null,
+            .control_shm_pool = null,
+            .control_data = &.{},
+            .control_size = 0,
+            .control_active = false,
+            .dirty = true,
+            .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *SelectionOverlay) void {
+        backend.stopStream();
         self.disposeAccumulated();
         self.freeBase();
+        if (self.background) |*bg| {
+            bg.deinit(self.allocator);
+            self.background = null;
+        }
         self.discardDraft();
         self.text_buf.deinit(self.allocator);
         self.preedit.deinit(self.allocator);
@@ -346,29 +439,34 @@ pub const SelectionOverlay = struct {
         self.annotations.deinit(self.allocator);
         if (self.cairo_cr) |cr| c.cairo_destroy(cr);
         if (self.cairo_surface) |cs| c.cairo_surface_destroy(cs);
-        for (&self.buffers) |*slot| { if (slot.buffer) |b| c.wl_buffer_destroy(b); slot.buffer = null; }
-        if (self.buffers[0].data.len > 0) { _ = c.munmap(self.buffers[0].data.ptr, self.buffers[0].size * 2); }
-        if (self.shm_pool) |p| c.wl_shm_pool_destroy(p);
+        self.freeBuffers();
         if (self.pointer) |p| c.wl_pointer_destroy(p);
         if (self.keyboard) |k| c.wl_keyboard_destroy(k);
         if (self.cursor_surface) |s| c.wl_surface_destroy(s);
         if (self.cursor_theme) |t| c.wl_cursor_theme_destroy(t);
-        if (self.layer_surface) |ls| c.zwlr_layer_surface_v1_destroy(ls);
-        if (self.surface) |s| c.wl_surface_destroy(s);
+        self.freeControl();
+        self.shell.destroy();
     }
 
     pub fn run(self: *SelectionOverlay) !?types.Rect {
-        try self.createLayerSurface();
+        try self.createShell();
         try self.setupPointer();
         try self.setupKeyboard();
         try self.conn.roundtrip();
         self.setupTextInput();
-        try self.allocBuffers();
+        try self.ensureBuffers();
         self.setupCursorTheme();
         self.setupFrameDump();
-        while (!self.should_close and self.state != .Done) {
+        while (!self.shell.closed and self.state != .Done) {
+            if (self.shell.width != self.buf_width or self.shell.height != self.buf_height) {
+                try self.ensureBuffers();
+            }
             if (self.dirty) {
-                self.render();
+                if (self.state == .ScrollingCapture and self.control_active) {
+                    self.renderControl();
+                } else if (!(self.state == .ScrollingCapture and self.scroll_hidden)) {
+                    self.render();
+                }
                 self.dirty = false;
             }
             if (self.pending_capture and self.state == .ScrollingCapture) {
@@ -395,8 +493,12 @@ pub const SelectionOverlay = struct {
         return types.Rect.init(x, y, w, h);
     }
 
-    pub fn getAction(self: *SelectionOverlay) Action { return self.pending_action; }
-    pub fn getResultImage(self: *SelectionOverlay) ?types.ImageBuffer { return self.accumulated; }
+    pub fn getAction(self: *SelectionOverlay) Action {
+        return self.pending_action;
+    }
+    pub fn getResultImage(self: *SelectionOverlay) ?types.ImageBuffer {
+        return self.accumulated;
+    }
     pub fn getStitchResults(self: *SelectionOverlay) []types.OverlapResult {
         return if (self.stitch_results) |r| r.items else &[_]types.OverlapResult{};
     }
@@ -404,16 +506,19 @@ pub const SelectionOverlay = struct {
         return self.annotations.items;
     }
 
+    /// Set the opaque full-screen backdrop (owns the ImageBuffer). Used by
+    /// backends that cannot composite a transparent fullscreen overlay.
+    pub fn setBackground(self: *SelectionOverlay, bg: ?types.ImageBuffer) void {
+        self.background = bg;
+    }
+
+    pub fn getBackground(self: *SelectionOverlay) ?types.ImageBuffer {
+        return self.background;
+    }
+
     // ---- Setup ----
-    fn createLayerSurface(self: *SelectionOverlay) !void {
-        self.surface = c.wl_compositor_create_surface(self.conn.compositor);
-        self.layer_surface = c.zwlr_layer_shell_v1_get_layer_surface(self.conn.layer_shell, self.surface, self.conn.output, c.ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "pinshot-overlay");
-        c.zwlr_layer_surface_v1_set_anchor(self.layer_surface, c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        c.zwlr_layer_surface_v1_set_exclusive_zone(self.layer_surface, -1);
-        c.zwlr_layer_surface_v1_set_keyboard_interactivity(self.layer_surface, 1);
-        _ = c.zwlr_layer_surface_v1_add_listener(self.layer_surface, &layerListener, self);
-        c.wl_surface_commit(self.surface);
-        while (!self.configured) { if (c.wl_display_dispatch(self.conn.display) < 0) return error.WaylandConnectionFailed; }
+    fn createShell(self: *SelectionOverlay) !void {
+        try backend.createShell(self.conn, &self.shell);
     }
     fn setupPointer(self: *SelectionOverlay) !void {
         if (self.conn.seat == null) return;
@@ -553,39 +658,79 @@ pub const SelectionOverlay = struct {
     }
 
     // ---- SHM ----
+    fn freeBuffers(self: *SelectionOverlay) void {
+        for (&self.buffers) |*slot| {
+            if (slot.buffer) |b| c.wl_buffer_destroy(b);
+            slot.buffer = null;
+        }
+        if (self.buffers[0].data.len > 0) {
+            _ = c.munmap(self.buffers[0].data.ptr, self.buffers[0].size * 2);
+        }
+        self.buffers = [_]ShmSlot{ .{ .buffer = null, .data = &.{}, .size = 0 }, .{ .buffer = null, .data = &.{}, .size = 0 } };
+        if (self.shm_pool) |p| c.wl_shm_pool_destroy(p);
+        self.shm_pool = null;
+        self.buf_width = 0;
+        self.buf_height = 0;
+    }
+
     fn allocBuffers(self: *SelectionOverlay) !void {
-        const stride = self.width * 4;
-        const buf_size: usize = @intCast(stride * self.height);
+        if (self.shell.width <= 0 or self.shell.height <= 0) return;
+        const stride = self.shell.width * 4;
+        const buf_size: usize = @intCast(stride * self.shell.height);
         const pool_size = buf_size * 2;
         const fd = c.memfd_create("pinshot-buf", c.MFD_CLOEXEC | c.MFD_ALLOW_SEALING);
         if (fd < 0) return error.OutOfMemory;
-        if (c.ftruncate(fd, @intCast(pool_size)) < 0) { _ = c.close(fd); return error.OutOfMemory; }
+        if (c.ftruncate(fd, @intCast(pool_size)) < 0) {
+            _ = c.close(fd);
+            return error.OutOfMemory;
+        }
         self.shm_pool = c.wl_shm_create_pool(self.conn.shm, fd, @intCast(pool_size));
         const data = c.mmap(null, pool_size, c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED, fd, 0);
-        if (data == c.MAP_FAILED) { _ = c.close(fd); return error.OutOfMemory; }
+        if (data == c.MAP_FAILED) {
+            _ = c.close(fd);
+            return error.OutOfMemory;
+        }
         const full: [*]u8 = @ptrCast(data);
         for (0..2) |i| {
             const offset: usize = i * buf_size;
-            self.buffers[i].buffer = c.wl_shm_pool_create_buffer(self.shm_pool, @intCast(offset), self.width, self.height, stride, c.WL_SHM_FORMAT_ARGB8888);
+            self.buffers[i].buffer = c.wl_shm_pool_create_buffer(self.shm_pool, @intCast(offset), self.shell.width, self.shell.height, stride, c.WL_SHM_FORMAT_ARGB8888);
             self.buffers[i].data = full[offset..][0..buf_size];
             self.buffers[i].size = buf_size;
         }
         _ = c.close(fd);
+        self.buf_width = self.shell.width;
+        self.buf_height = self.shell.height;
+    }
+
+    fn ensureBuffers(self: *SelectionOverlay) !void {
+        if (self.buf_width == self.shell.width and self.buf_height == self.shell.height and self.buffers[0].data.len > 0) return;
+        self.freeBuffers();
+        try self.allocBuffers();
+        self.current_buffer = 0;
+        self.dirty = true;
     }
 
     // ---- Rendering ----
     fn render(self: *SelectionOverlay) void {
         const slot = &self.buffers[self.current_buffer];
-        const stride = self.width * 4;
+        if (slot.data.len == 0 or self.shell.width <= 0 or self.shell.height <= 0) return;
+        const stride = self.shell.width * 4;
         if (self.cairo_surface) |cs| c.cairo_surface_destroy(cs);
         if (self.cairo_cr) |cr| c.cairo_destroy(cr);
-        self.cairo_surface = c.cairo_image_surface_create_for_data(slot.data.ptr, c.CAIRO_FORMAT_ARGB32, self.width, self.height, stride);
+        self.cairo_surface = c.cairo_image_surface_create_for_data(slot.data.ptr, c.CAIRO_FORMAT_ARGB32, self.shell.width, self.shell.height, stride);
         self.cairo_cr = c.cairo_create(self.cairo_surface);
         const cr = self.cairo_cr;
 
         c.cairo_set_operator(cr, c.CAIRO_OPERATOR_SOURCE);
-        c.cairo_set_source_rgba(cr, 0, 0, 0, 0);
-        c.cairo_paint(cr);
+        if (self.background) |bg| {
+            const bgs = c.cairo_image_surface_create_for_data(bg.data.ptr, c.CAIRO_FORMAT_ARGB32, @intCast(bg.width), @intCast(bg.height), @intCast(bg.stride));
+            c.cairo_set_source_surface(cr, bgs, 0, 0);
+            c.cairo_paint(cr);
+            c.cairo_surface_destroy(bgs);
+        } else {
+            c.cairo_set_source_rgba(cr, 0, 0, 0, 0);
+            c.cairo_paint(cr);
+        }
         c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
         c.cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
         c.cairo_paint(cr);
@@ -605,6 +750,14 @@ pub const SelectionOverlay = struct {
                     c.cairo_fill(cr);
                     c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
                     c.cairo_surface_destroy(bs);
+                } else if (self.background) |bg| {
+                    const bgs = c.cairo_image_surface_create_for_data(bg.data.ptr, c.CAIRO_FORMAT_ARGB32, @intCast(bg.width), @intCast(bg.height), @intCast(bg.stride));
+                    c.cairo_set_operator(cr, c.CAIRO_OPERATOR_SOURCE);
+                    c.cairo_set_source_surface(cr, bgs, 0, 0);
+                    c.cairo_rectangle(cr, sx, sy, sw, sh);
+                    c.cairo_fill(cr);
+                    c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
+                    c.cairo_surface_destroy(bgs);
                 } else {
                     c.cairo_set_operator(cr, c.CAIRO_OPERATOR_CLEAR);
                     c.cairo_rectangle(cr, sx, sy, sw, sh);
@@ -630,17 +783,19 @@ pub const SelectionOverlay = struct {
                 self.renderToolbar(cr, sx, sy, sw, sh);
             }
             if (self.state == .ScrollingCapture) {
-            self.renderStrip(cr, sx, sy, sw, sh);
-            self.renderPreview(cr, sx, sy, sw, sh);
-        }
+                self.renderStrip(cr, sx, sy, sw, sh);
+                self.renderPreview(cr, sx, sy, sw, sh);
+            }
         }
 
         c.cairo_surface_flush(self.cairo_surface);
-        c.cairo_destroy(cr); self.cairo_cr = null;
-        c.cairo_surface_destroy(self.cairo_surface); self.cairo_surface = null;
-        c.wl_surface_attach(self.surface, slot.buffer, 0, 0);
-        c.wl_surface_damage_buffer(self.surface, 0, 0, self.width, self.height);
-        c.wl_surface_commit(self.surface);
+        c.cairo_destroy(cr);
+        self.cairo_cr = null;
+        c.cairo_surface_destroy(self.cairo_surface);
+        self.cairo_surface = null;
+        c.wl_surface_attach(self.shell.wl_surface, slot.buffer, 0, 0);
+        c.wl_surface_damage_buffer(self.shell.wl_surface, 0, 0, self.shell.width, self.shell.height);
+        c.wl_surface_commit(self.shell.wl_surface);
         self.current_buffer = 1 - self.current_buffer;
     }
 
@@ -723,7 +878,7 @@ pub const SelectionOverlay = struct {
     }
 
     fn centeredToolbarX(self: *SelectionOverlay, sx: f64, sw: f64, total_w: f64) f64 {
-        const max_x = @as(f64, @floatFromInt(self.width)) - total_w - 2 * PAD;
+        const max_x = @as(f64, @floatFromInt(self.shell.width)) - total_w - 2 * PAD;
         var tb_x = sx + (sw - total_w) / 2.0;
         if (tb_x < PAD) tb_x = PAD;
         if (tb_x > max_x) tb_x = max_x;
@@ -742,7 +897,7 @@ pub const SelectionOverlay = struct {
         const has_sub = self.active_tool != null;
         const need = BTN_H + 2.0 * PAD + (if (has_sub) SUB_H + 6.0 else 0.0);
 
-        const scr_h = @as(f64, @floatFromInt(self.height));
+        const scr_h = @as(f64, @floatFromInt(self.shell.height));
         var bg_y: f64 = undefined;
         const below_top = sy + sh + TOOLBAR_GAP;
         const above_top = sy - TOOLBAR_GAP - need;
@@ -789,7 +944,7 @@ pub const SelectionOverlay = struct {
             self.btn_rects[i] = .{ .x = bx, .y = tb_y, .w = BTN_W, .h = BTN_H };
 
             const active = if (self.active_tool) |t| (kind == toolBtnKind(t)) else false;
-            const disabled = kind == .scroll and self.scroll_locked;
+            const disabled = (kind == .scroll and self.scroll_locked) or (kind == .scroll and !backend.supportsFastCapture());
             const color = if (disabled) DISABLED else if (active) ACCENT else INK;
             drawIcon(cr, kind, bx, tb_y, BTN_W, color);
 
@@ -806,7 +961,7 @@ pub const SelectionOverlay = struct {
             // when there is not enough room below.
             const sub_y = blk: {
                 const below = g.bg_y + BTN_H + 2 * PAD + SUB_GAP;
-                if (below + SUB_H <= @as(f64, @floatFromInt(self.height)) - PAD) break :blk below;
+                if (below + SUB_H <= @as(f64, @floatFromInt(self.shell.height)) - PAD) break :blk below;
                 break :blk g.bg_y - SUB_GAP - SUB_H;
             };
             self.renderSubToolbar(cr, tb_x, sub_y, total_w);
@@ -989,14 +1144,14 @@ pub const SelectionOverlay = struct {
         if (acc.width == 0 or acc.height == 0) return;
 
         const tw: f64 = PREVIEW_W;
-        const max_h: f64 = @as(f64, @floatFromInt(self.height)) - 2 * PAD;
+        const max_h: f64 = @as(f64, @floatFromInt(self.shell.height)) - 2 * PAD;
         var th: f64 = tw * @as(f64, @floatFromInt(acc.height)) / @as(f64, @floatFromInt(acc.width));
         th = @max(1.0, @min(th, max_h));
 
         // Place it to the right of the selection; fall back to the left if the
         // right side would overflow the output.
         var px: f64 = sx + sw + PREVIEW_GAP;
-        if (px + tw > @as(f64, @floatFromInt(self.width)) - PAD) {
+        if (px + tw > @as(f64, @floatFromInt(self.shell.width)) - PAD) {
             px = sx - PREVIEW_GAP - tw;
             if (px < PAD) px = PAD;
         }
@@ -1115,17 +1270,17 @@ pub const SelectionOverlay = struct {
             const pad: i32 = @intFromFloat(PAD);
             c.wl_region_add(region, r.x - pad, r.y - pad, r.w + 2 * pad, r.h + 2 * pad);
         }
-        c.wl_surface_set_input_region(self.surface, region);
+        c.wl_surface_set_input_region(self.shell.wl_surface, region);
         c.wl_region_destroy(region);
-        c.wl_surface_commit(self.surface);
+        c.wl_surface_commit(self.shell.wl_surface);
     }
 
     fn setInteractiveInputRegion(self: *SelectionOverlay) void {
         const region = c.wl_compositor_create_region(self.conn.compositor);
-        c.wl_region_add(region, 0, 0, self.width, self.height);
-        c.wl_surface_set_input_region(self.surface, region);
+        c.wl_region_add(region, 0, 0, self.shell.width, self.shell.height);
+        c.wl_surface_set_input_region(self.shell.wl_surface, region);
         c.wl_region_destroy(region);
-        c.wl_surface_commit(self.surface);
+        c.wl_surface_commit(self.shell.wl_surface);
     }
 
     // ---- Annotation interaction helpers ----
@@ -1276,6 +1431,10 @@ pub const SelectionOverlay = struct {
 
     fn handleToolbarButton(self: *SelectionOverlay, kind: BtnKind) void {
         if (kind == .scroll and self.scroll_locked) return;
+        if (kind == .scroll and !backend.supportsFastCapture()) {
+            std.debug.print("pinshot: scroll capture needs a fast capture backend (not available on this compositor yet)\n", .{});
+            return;
+        }
         switch (kind) {
             .tool_pencil, .tool_rect, .tool_ellipse, .tool_line, .tool_arrow, .tool_mosaic, .tool_text => {
                 const k = toolKindOf(kind) orelse return;
@@ -1306,6 +1465,24 @@ pub const SelectionOverlay = struct {
                 self.freeBase();
                 self.state = .ScrollingCapture;
                 self.pending_capture = true;
+                // Decide which side the preview panel should sit on: opposite of
+                // the selection so it doesn't cover what the user is scrolling,
+                // defaulting to the left. (Wayland lets the compositor choose the
+                // window's real position; this primarily drives our layout.)
+                if (self.shell.width > 0) {
+                    const sel_cx = (self.sel_start_x + self.sel_end_x) / 2.0;
+                    self.preview_on_left = sel_cx >= @as(f64, @floatFromInt(self.shell.width)) * 0.5;
+                } else {
+                    self.preview_on_left = true;
+                }
+                // GNOME's opaque overlay cannot show the live app underneath; hide
+                // the surface (no buffer) so the app is visible while scrolling
+                // and the screencast captures the live desktop rather than us.
+                if (backend.needsOpaqueBackground()) {
+                    self.shell.hide(self.conn.display);
+                    self.scroll_hidden = true;
+                    self.showControlBar() catch {};
+                }
                 self.setStripInputRegion();
                 self.applyCursor();
             },
@@ -1319,6 +1496,7 @@ pub const SelectionOverlay = struct {
             img.deinit(self.allocator);
             self.accumulated = null;
         }
+        self.disposePrevAccumulated();
         if (self.stitch_results) |*res| {
             res.deinit(self.allocator);
             self.stitch_results = null;
@@ -1331,6 +1509,14 @@ pub const SelectionOverlay = struct {
         self.last_confident = false;
         self.frame_count = 0;
         self.first_capture_done = false;
+        self.scroll_paused = false;
+    }
+
+    fn disposePrevAccumulated(self: *SelectionOverlay) void {
+        if (self.prev_accumulated) |*img| {
+            img.deinit(self.allocator);
+            self.prev_accumulated = null;
+        }
     }
 
     fn freeBase(self: *SelectionOverlay) void {
@@ -1340,12 +1526,195 @@ pub const SelectionOverlay = struct {
         }
     }
 
+    /// Hide the overlay (if the backend's capture includes this surface) so a
+    /// full-screen capture returns the desktop rather than our dim mask/toolbar.
+    /// The next render re-attaches a real buffer.
+    fn captureVisibly(self: *SelectionOverlay, rect: types.Rect) !types.ImageBuffer {
+        if (backend.needsHideBeforeCapture()) {
+            self.shell.hide(self.conn.display);
+            defer self.dirty = true;
+        }
+        return backend.captureRegion(self.allocator, self.conn, rect);
+    }
+
+    fn captureContentVisibly(self: *SelectionOverlay, rect: types.Rect) !types.ImageBuffer {
+        if (backend.needsHideBeforeCapture()) {
+            self.shell.hide(self.conn.display);
+            defer self.dirty = true;
+        }
+        return backend.captureRegionContent(self.allocator, self.conn, rect);
+    }
+
+    /// Capture the border-free content of a selection region via the fast frame
+    /// source (used by the scroll-capture loop). Unlike `captureVisibly`, this
+    /// never hides the overlay: during scroll capture the selection interior is
+    /// already transparent, and the streamed frame is the live desktop.
+    fn captureContentStreaming(self: *SelectionOverlay, rect: types.Rect) !types.ImageBuffer {
+        return backend.captureRegionStreaming(self.allocator, self.conn, rect);
+    }
+
+    /// Hide the overlay surface for the final single-frame capture in
+    /// `main.zig` (which happens after `run()` has already returned a request).
+    pub fn hideOverlay(self: *SelectionOverlay) void {
+        if (backend.needsHideBeforeCapture()) self.shell.hide(self.conn.display);
+    }
+
+    // ---- Scroll control bar (GNOME) ----
+
+    fn showControlBar(self: *SelectionOverlay) !void {
+        try backend.createControlShell(self.conn, &self.control, 220, 440);
+
+        const cw = self.control.width;
+        const ch = self.control.height;
+        const stride = cw * 4;
+        const size: usize = @intCast(stride * ch);
+        const fd = c.memfd_create("pinshot-ctl", c.MFD_CLOEXEC | c.MFD_ALLOW_SEALING);
+        if (fd < 0) return error.OutOfMemory;
+        if (c.ftruncate(fd, @intCast(size)) < 0) {
+            _ = c.close(fd);
+            return error.OutOfMemory;
+        }
+        self.control_shm_pool = c.wl_shm_create_pool(self.conn.shm, fd, @intCast(size));
+        const data = c.mmap(null, size, c.PROT_READ | c.PROT_WRITE, c.MAP_SHARED, fd, 0);
+        if (data == c.MAP_FAILED) {
+            _ = c.close(fd);
+            return error.OutOfMemory;
+        }
+        self.control_buffer = c.wl_shm_pool_create_buffer(self.control_shm_pool, 0, cw, ch, stride, c.WL_SHM_FORMAT_ARGB8888);
+        self.control_data = @as([*]u8, @ptrCast(data))[0..size];
+        self.control_size = size;
+        _ = c.close(fd);
+
+        self.control_active = true;
+        self.renderControl();
+    }
+
+    fn renderControl(self: *SelectionOverlay) void {
+        if (!self.control_active or self.control_buffer == null) return;
+        const cw = self.control.width;
+        const ch = self.control.height;
+        const cs = c.cairo_image_surface_create_for_data(self.control_data.ptr, c.CAIRO_FORMAT_ARGB32, cw, ch, cw * 4);
+        const cr = c.cairo_create(cs);
+
+        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_SOURCE);
+        c.cairo_set_source_rgba(cr, 0.10, 0.10, 0.10, 1);
+        c.cairo_paint(cr);
+        c.cairo_set_operator(cr, c.CAIRO_OPERATOR_OVER);
+
+        // Live filmstrip thumbnail of the stitched result (tall vertical preview).
+        if (self.accumulated) |acc| {
+            if (acc.width > 0 and acc.height > 0) {
+                const max_w: f64 = 196;
+                const max_h: f64 = 250;
+                var tw: f64 = max_w;
+                var th: f64 = tw * @as(f64, @floatFromInt(acc.height)) / @as(f64, @floatFromInt(acc.width));
+                if (th > max_h) {
+                    th = max_h;
+                    tw = th * @as(f64, @floatFromInt(acc.width)) / @as(f64, @floatFromInt(acc.height));
+                }
+                const tw_i: u32 = @intFromFloat(@max(1, tw));
+                const th_i: u32 = @intFromFloat(@max(1, th));
+                const thumb = self.allocator.alloc(u8, @as(usize, tw_i) * @as(usize, th_i) * 4) catch null;
+                if (thumb) |t| {
+                    defer self.allocator.free(t);
+                    const aw = acc.width;
+                    const ah = acc.height;
+                    var ty: u32 = 0;
+                    while (ty < th_i) : (ty += 1) {
+                        const sy: usize = @as(usize, ty) * ah / th_i;
+                        const row = acc.row(@intCast(sy));
+                        const dbase = @as(usize, ty) * @as(usize, tw_i);
+                        var tx: u32 = 0;
+                        while (tx < tw_i) : (tx += 1) {
+                            const sx: usize = @as(usize, tx) * aw / tw_i;
+                            const si = sx * 4;
+                            const di = (dbase + tx) * 4;
+                            t[di] = row[si];
+                            t[di + 1] = row[si + 1];
+                            t[di + 2] = row[si + 2];
+                            t[di + 3] = 0xFF;
+                        }
+                    }
+                    const tx0 = (220 - @as(f64, @floatFromInt(tw_i))) / 2.0;
+                    const ts = c.cairo_image_surface_create_for_data(t.ptr, c.CAIRO_FORMAT_ARGB32, @intCast(tw_i), @intCast(th_i), @intCast(tw_i * 4));
+                    c.cairo_set_source_surface(cr, ts, tx0, 10);
+                    c.cairo_rectangle(cr, tx0, 10, @floatFromInt(tw_i), @floatFromInt(th_i));
+                    _ = c.cairo_fill(cr);
+                    c.cairo_surface_destroy(ts);
+                }
+            }
+        }
+
+        const btns = controlButtons();
+        drawControlButton(cr, btns.undo, "Undo");
+        drawControlButton(cr, btns.pause, if (self.scroll_paused) "Resume" else "Pause");
+        drawControlButton(cr, btns.done, "Done ✓");
+
+        c.cairo_select_font_face(cr, "Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_NORMAL);
+        c.cairo_set_font_size(cr, 13);
+        const side_tag: []const u8 = if (self.preview_on_left) "L" else "R";
+        var sbuf: [256]u8 = std.mem.zeroes([256]u8);
+        const text = std.fmt.bufPrint(&sbuf, "[{s}] frames {d} · {d}px", .{
+            side_tag,
+            self.frame_count,
+            if (self.accumulated) |a| a.height else 0,
+        }) catch "scroll";
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+        c.cairo_move_to(cr, 10, 268);
+        _ = c.cairo_show_text(cr, @ptrCast(text.ptr));
+
+        var sbuf2: [256]u8 = std.mem.zeroes([256]u8);
+        if (self.scroll_paused) {
+            const t2 = std.fmt.bufPrint(&sbuf2, "paused", .{}) catch "paused";
+            c.cairo_set_source_rgba(cr, 0.7, 0.7, 0.7, 1);
+            c.cairo_move_to(cr, 10, 290);
+            _ = c.cairo_show_text(cr, @ptrCast(t2.ptr));
+        } else if (self.last_result) |r| {
+            const t2 = std.fmt.bufPrint(&sbuf2, "overlap {d}px · score {d:.1}{s}", .{
+                r.overlap,
+                r.score,
+                if (r.confident) "" else " · low",
+            }) catch "…";
+            if (r.confident) {
+                c.cairo_set_source_rgba(cr, 0.4, 0.9, 0.4, 1);
+            } else {
+                c.cairo_set_source_rgba(cr, 1.0, 0.55, 0.2, 1);
+            }
+            c.cairo_move_to(cr, 10, 290);
+            _ = c.cairo_show_text(cr, @ptrCast(t2.ptr));
+        }
+
+        c.cairo_surface_flush(cs);
+        c.cairo_destroy(cr);
+        c.cairo_surface_destroy(cs);
+
+        c.wl_surface_attach(self.control.wl_surface, self.control_buffer, 0, 0);
+        c.wl_surface_damage_buffer(self.control.wl_surface, 0, 0, cw, ch);
+        c.wl_surface_commit(self.control.wl_surface);
+    }
+
+    fn freeControl(self: *SelectionOverlay) void {
+        if (self.control_buffer) |b| c.wl_buffer_destroy(b);
+        self.control_buffer = null;
+        if (self.control_shm_pool) |p| c.wl_shm_pool_destroy(p);
+        self.control_shm_pool = null;
+        if (self.control_data.len > 0) _ = c.munmap(self.control_data.ptr, self.control_size);
+        self.control_data = &.{};
+        self.control_size = 0;
+        self.control.destroy();
+        self.control = .{};
+        self.control_active = false;
+    }
+
     /// Capture the chosen region once, so the annotation phase can show the real
     /// pixels and bake mosaic effects into them live (before save/copy).
     fn captureBase(self: *SelectionOverlay) void {
         self.freeBase();
         const sel = self.getSelection() orelse return;
-        var img = capture_mod.captureRegion(self.allocator, self.conn, sel) catch return;
+        var img = if (self.background) |bg|
+            bg.crop(self.allocator, @intCast(sel.x), @intCast(sel.y), @intCast(sel.w), @intCast(sel.h)) catch return
+        else
+            self.captureVisibly(sel) catch return;
         setAlphaOpaque(&img);
         self.base_img = img;
         self.base_x = sel.x;
@@ -1428,7 +1797,13 @@ pub const SelectionOverlay = struct {
 
     fn firstCapture(self: *SelectionOverlay) void {
         const rect = self.getSelection() orelse return;
-        var img = capture_mod.captureRegionContent(self.allocator, self.conn, rect) catch |err| {
+        if (backend.streamRequiresSetup()) {
+            backend.startStream(self.allocator) catch |err| {
+                std.debug.print("ScreenCast capture failed to start: {}\n", .{err});
+                return;
+            };
+        }
+        var img = self.captureContentStreaming(rect) catch |err| {
             std.debug.print("First-frame capture failed: {}\n", .{err});
             return;
         };
@@ -1449,13 +1824,15 @@ pub const SelectionOverlay = struct {
     /// Stitch a freshly-captured frame onto the accumulated buffer. The frame's
     /// pixels are copied, so the caller keeps ownership of `frame`.
     fn stitchFrame(self: *SelectionOverlay, frame: types.ImageBuffer) void {
-        var acc = self.accumulated orelse return;
-        const stitched = stitch.stitchTwoImages(self.allocator, acc, frame, .{}) catch |err| {
+        const prev = self.accumulated orelse return;
+        const stitched = stitch.stitchTwoImages(self.allocator, prev, frame, .{}) catch |err| {
             std.debug.print("Stitch failed: {}\n", .{err});
             return;
         };
 
-        acc.deinit(self.allocator);
+        // Keep the pre-stitch image for one-level undo (do not free `prev`).
+        self.disposePrevAccumulated();
+        self.prev_accumulated = prev;
         self.accumulated = stitched.image;
         self.last_result = stitched.result;
         self.last_confident = stitched.result.confident;
@@ -1472,13 +1849,36 @@ pub const SelectionOverlay = struct {
         );
     }
 
+    /// Undo the most recent stitch: restore the image from before the last
+    /// frame, drop the last overlap result, and resume from there.
+    fn undoLastFrame(self: *SelectionOverlay) void {
+        const prev = self.prev_accumulated orelse return;
+        if (self.accumulated) |*img| img.deinit(self.allocator);
+        self.accumulated = prev;
+        self.prev_accumulated = null;
+        if (self.stitch_results) |*res| {
+            if (res.items.len > 0) _ = res.pop();
+        }
+        if (self.frame_count > 1) self.frame_count -= 1;
+        if (self.stitch_results) |res| {
+            self.last_result = if (res.items.len > 0) res.items[res.items.len - 1] else null;
+            self.last_confident = if (self.last_result) |r| r.confident else false;
+        }
+        self.dirty = true;
+    }
+
+    fn togglePause(self: *SelectionOverlay) void {
+        self.scroll_paused = !self.scroll_paused;
+        self.dirty = true;
+    }
+
     fn captureAndStitch(self: *SelectionOverlay) void {
         if (!self.first_capture_done) {
             self.firstCapture();
             return;
         }
         const rect = self.getSelection() orelse return;
-        var new_img = capture_mod.captureRegionContent(self.allocator, self.conn, rect) catch |err| {
+        var new_img = self.captureContentStreaming(rect) catch |err| {
             std.debug.print("Frame capture failed: {}\n", .{err});
             return;
         };
@@ -1502,12 +1902,13 @@ pub const SelectionOverlay = struct {
     /// MIN_SHIFT_RATIO of the frame height — giving a stable ~60% overlap
     /// regardless of whether the user scrolls fast or slow.
     fn maybeAutoCapture(self: *SelectionOverlay) void {
+        if (self.scroll_paused) return;
         if (!self.first_capture_done) return;
         if (self.accumulated) |acc| {
             if (acc.height >= MAX_SCROLL_PX) return;
         }
         const rect = self.getSelection() orelse return;
-        var frame = capture_mod.captureRegionContent(self.allocator, self.conn, rect) catch return;
+        var frame = self.captureContentStreaming(rect) catch return;
 
         const sig = frameSignature(self.allocator, frame, SIG_STEP) catch {
             frame.deinit(self.allocator);
@@ -1578,23 +1979,67 @@ fn drawIcon(cr: ?*c.cairo_t, kind: BtnKind, bx: f64, by: f64, s: f64, rgb: svg.R
     _ = c.cairo_stroke(cr);
 }
 
-// ---- Callbacks ----
-fn layerConfigure(data: ?*anyopaque, ls: ?*c.struct_zwlr_layer_surface_v1, serial: u32, w: u32, h: u32) callconv(.c) void {
-    const self: *SelectionOverlay = @ptrCast(@alignCast(data));
-    self.width = @intCast(w); self.height = @intCast(h); self.configured = true;
-    c.zwlr_layer_surface_v1_ack_configure(ls, serial);
-}
-fn layerClosed(data: ?*anyopaque, _: ?*c.struct_zwlr_layer_surface_v1) callconv(.c) void { @as(*SelectionOverlay, @ptrCast(@alignCast(data))).should_close = true; }
-const layerListener = c.zwlr_layer_surface_v1_listener{ .configure = layerConfigure, .closed = layerClosed };
+// ---- Scroll control bar helpers (GNOME) ----
 
-fn pointerEnter(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, _: ?*c.wl_surface, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
+const ControlBtn = enum { undo, pause, done };
+
+fn controlButtons() struct { done: BtnRect, pause: BtnRect, undo: BtnRect } {
+    const y: f64 = 440 - 12 - 30;
+    const btn_w: f64 = 60;
+    const gap: f64 = 6;
+    const total: f64 = 3 * btn_w + 2 * gap;
+    const x0: f64 = (220 - total) / 2;
+    const x_undo = x0;
+    const x_pause = x0 + btn_w + gap;
+    const x_done = x0 + 2 * (btn_w + gap);
+    return .{
+        .undo = .{ .x = x_undo, .y = y, .w = btn_w, .h = 30 },
+        .pause = .{ .x = x_pause, .y = y, .w = btn_w, .h = 30 },
+        .done = .{ .x = x_done, .y = y, .w = btn_w, .h = 30 },
+    };
+}
+
+fn controlButtonAt(px: f64, py: f64) ?ControlBtn {
+    const b = controlButtons();
+    if (px >= b.done.x and px <= b.done.x + b.done.w and py >= b.done.y and py <= b.done.y + b.done.h) return .done;
+    if (px >= b.pause.x and px <= b.pause.x + b.pause.w and py >= b.pause.y and py <= b.pause.y + b.pause.h) return .pause;
+    if (px >= b.undo.x and px <= b.undo.x + b.undo.w and py >= b.undo.y and py <= b.undo.y + b.undo.h) return .undo;
+    return null;
+}
+
+fn drawControlButton(cr: ?*c.cairo_t, r: BtnRect, label: []const u8) void {
+    c.cairo_set_source_rgba(cr, 0.24, 0.24, 0.24, 1);
+    c.cairo_rectangle(cr, r.x, r.y, r.w, r.h);
+    _ = c.cairo_fill(cr);
+    c.cairo_set_source_rgba(cr, 0.5, 0.5, 0.5, 1);
+    c.cairo_set_line_width(cr, 1);
+    c.cairo_rectangle(cr, r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    _ = c.cairo_stroke(cr);
+
+    c.cairo_select_font_face(cr, "Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_NORMAL);
+    c.cairo_set_font_size(cr, 13);
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+    var te: c.cairo_text_extents_t = undefined;
+    _ = c.cairo_text_extents(cr, @ptrCast(label.ptr), &te);
+    const tx = r.x + (r.w - te.width) / 2.0 - te.x_bearing;
+    const ty = r.y + (r.h - te.height) / 2.0 - te.y_bearing;
+    c.cairo_move_to(cr, tx, ty);
+    _ = c.cairo_show_text(cr, @ptrCast(label.ptr));
+}
+
+// ---- Callbacks ----
+fn pointerEnter(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, surface: ?*c.wl_surface, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
     const self: *SelectionOverlay = @ptrCast(@alignCast(data));
     self.pointer_serial = serial;
+    self.pointer_on_control = (surface != null and surface == self.control.wl_surface);
     self.pointer_x = @as(f64, @floatFromInt(sx)) / 256.0;
     self.pointer_y = @as(f64, @floatFromInt(sy)) / 256.0;
     self.applyCursor();
 }
-fn pointerLeave(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface) callconv(.c) void {}
+fn pointerLeave(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: ?*c.wl_surface) callconv(.c) void {
+    const self: *SelectionOverlay = @ptrCast(@alignCast(data));
+    self.pointer_on_control = false;
+}
 fn pointerMotion(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, sx: c.wl_fixed_t, sy: c.wl_fixed_t) callconv(.c) void {
     const self: *SelectionOverlay = @ptrCast(@alignCast(data));
     const px = @as(f64, @floatFromInt(sx)) / 256.0;
@@ -1622,10 +2067,34 @@ fn pointerMotion(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, sx: c.wl_fixed_t,
     }
 }
 
-fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32, button: u32, state: u32) callconv(.c) void {
+fn pointerButton(data: ?*anyopaque, _: ?*c.wl_pointer, serial: u32, _: u32, button: u32, state: u32) callconv(.c) void {
     const self: *SelectionOverlay = @ptrCast(@alignCast(data));
-    if (button != 272) return;
     const pressed = state == c.WL_POINTER_BUTTON_STATE_PRESSED;
+
+    // Scroll preview panel (GNOME): buttons are clickable; a drag anywhere else
+    // starts an interactive move so the user can slide the panel out of the way.
+    if (self.state == .ScrollingCapture and self.control_active and self.pointer_on_control) {
+        if (!pressed) return;
+        if (button == 272) {
+            if (controlButtonAt(self.pointer_x, self.pointer_y)) |btn| {
+                switch (btn) {
+                    .done => {
+                        self.pending_action = .ScrollSS;
+                        self.state = .Done;
+                    },
+                    .pause => self.togglePause(),
+                    .undo => self.undoLastFrame(),
+                }
+            } else if (self.control.xdg_toplevel) |tl| {
+                c.xdg_toplevel_move(tl, self.conn.seat, serial);
+            }
+        } else if (button == 273) {
+            self.exitProgram();
+        }
+        return;
+    }
+
+    if (button != 272) return;
     self.dirty = true;
     const px = self.pointer_x;
     const py = self.pointer_y;

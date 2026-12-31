@@ -12,13 +12,5 @@ const struct wl_interface ext_foreign_toplevel_handle_v1_interface = {
     .events = 0,
 };
 
-// From wlr-layer-shell (references xdg_popup)
-extern const struct wl_interface xdg_popup_interface;
-const struct wl_interface xdg_popup_interface = {
-    .name = "xdg_popup",
-    .version = 1,
-    .method_count = 0,
-    .methods = 0,
-    .event_count = 0,
-    .events = 0,
-};
+// Note: xdg_popup_interface was previously stubbed here for wlr-layer-shell,
+// but it is now defined by the real xdg-shell-protocol.c generated client code.

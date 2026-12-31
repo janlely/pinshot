@@ -11,3 +11,11 @@ zig-out/
 # Test images
 test/*.png# Captured test frames (regenerated per-session, may be corrupt)
 frame_*.png
+
+# Ad-hoc test/debug artifacts (kept out of the repo)
+/*.log
+apt.txt
+build.txt
+check.txt
+gsetting.txt
+screen-cast.tst

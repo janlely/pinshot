@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <poll.h>
+#include <pthread.h>
 
 // Generated protocol headers
 #include "ext-image-capture-source-v1-client.h"
@@ -27,6 +28,7 @@
 #include "wlr-layer-shell-unstable-v1-client.h"
 #include "wlr-screencopy-unstable-v1-client.h"
 #include "text-input-unstable-v3-client.h"
+#include "xdg-shell-client-protocol.h"
 
 // Cairo for drawing
 #include <cairo/cairo.h>
@@ -36,8 +38,13 @@
 #include <gdk/gdk.h>
 #include <gdk/wayland/gdkwayland.h>
 
-// GLib
+// GLib / GIO (GDBus portal capture + clipboard)
 #include <glib.h>
+#include <gio/gio.h>
+
+// PipeWire (ScreenCast portal frame capture)
+#include <pipewire/pipewire.h>
+#include <spa/utils/type.h>
 
 // zlib for PNG compression
 #include <zlib.h>
