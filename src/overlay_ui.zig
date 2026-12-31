@@ -805,13 +805,19 @@ pub const SelectionOverlay = struct {
         c.cairo_rectangle(cr, sx, sy, sw, sh);
         c.cairo_clip(cr);
 
+        // Mosaics first so strokes/text always sit on top, matching export order.
         for (self.annotations.items) |*ann| {
-            if (ann.kind == .mosaic) continue; // baked into base_img
+            if (ann.kind == .mosaic and ann.points.len >= 2) {
+                self.drawMosaicRegion(cr, ann.points[0], ann.points[1], ann.width, ann.mosaic_mode);
+            }
+        }
+        for (self.annotations.items) |*ann| {
+            if (ann.kind == .mosaic) continue;
             annotate.drawAnnotation(cr, ann.kind, ann.points, ann.color, ann.alpha, ann.width, ann.text, ann.mosaic_mode);
         }
         if (self.draft) |*d| {
             if (d.kind == .mosaic) {
-                self.drawMosaicDraftEffect(cr, d);
+                if (d.points.items.len >= 2) self.drawMosaicRegion(cr, d.points.items[0], d.points.items[1], d.width, d.mosaic_mode);
             } else {
                 annotate.drawAnnotation(cr, d.kind, d.points.items, d.color, d.alpha, d.width, null, d.mosaic_mode);
             }
@@ -831,19 +837,17 @@ pub const SelectionOverlay = struct {
         c.cairo_restore(cr);
     }
 
-    /// Live preview of the in-progress mosaic: shown while dragging so block/blur
-    /// are visible immediately rather than only after commit.
-    fn drawMosaicDraftEffect(self: *SelectionOverlay, cr: ?*c.cairo_t, d: *annotate.Draft) void {
-        if (d.points.items.len < 2) return;
-        const p0 = d.points.items[0];
-        const p1 = d.points.items[1];
+    /// Draw a mosaic (block-mean / blur / solid) over the live base image without
+    /// mutating `base_img`, so the effect can be undone cleanly. `p0`/`p1` are in
+    /// screen coordinates.
+    fn drawMosaicRegion(self: *SelectionOverlay, cr: ?*c.cairo_t, p0: types.Point, p1: types.Point, width: f64, mode: annotate.MosaicMode) void {
         const x0 = @min(p0.x, p1.x);
         const y0 = @min(p0.y, p1.y);
         const x1 = @max(p0.x, p1.x);
         const y1 = @max(p0.y, p1.y);
         if (x1 <= x0 or y1 <= y0) return;
 
-        if (d.mosaic_mode == .solid) {
+        if (mode == .solid) {
             c.cairo_set_source_rgba(cr, 0, 0, 0, 1);
             c.cairo_rectangle(cr, @floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0));
             _ = c.cairo_fill(cr);
@@ -868,7 +872,7 @@ pub const SelectionOverlay = struct {
         defer crop.deinit(self.allocator);
 
         // The crop's top-left is (cx0, cy0) in screen space.
-        annotate.applyMosaicRegion(&crop, p0, p1, cx0, cy0, d.width, d.mosaic_mode, self.allocator);
+        annotate.applyMosaicRegion(&crop, p0, p1, cx0, cy0, width, mode, self.allocator);
 
         const cs = c.cairo_image_surface_create_for_data(crop.data.ptr, c.CAIRO_FORMAT_ARGB32, @intCast(crop.width), @intCast(crop.height), @intCast(crop.stride));
         defer _ = c.cairo_surface_destroy(cs);
@@ -1338,12 +1342,6 @@ pub const SelectionOverlay = struct {
                 self.draft = null;
                 return;
             };
-            // Bake a mosaic into the live base image so its effect is visible now.
-            if (ann.kind == .mosaic) {
-                if (self.base_img) |*base| {
-                    annotate.applyMosaicRegion(base, ann.points[0], ann.points[1], self.base_x, self.base_y, ann.width, ann.mosaic_mode, self.allocator);
-                }
-            }
             d.deinit(self.allocator);
             self.draft = null;
             self.dirty = true;
@@ -1358,6 +1356,12 @@ pub const SelectionOverlay = struct {
     }
 
     fn undoAnnotation(self: *SelectionOverlay) void {
+        // Undoing while typing discards the uncommitted text annotation.
+        if (self.editing_text) {
+            self.cancelTextEditing();
+            self.dirty = true;
+            return;
+        }
         if (self.annotations.pop()) |ann| {
             var a = ann;
             a.deinit(self.allocator);
